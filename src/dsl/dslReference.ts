@@ -33,8 +33,8 @@ El editor utiliza un lenguaje declarativo JSON diseñado específicamente para s
    - \`autoFillFrame\`: \`true\` por defecto en la raíz de la escena (auto-zoom inteligente que llena la pantalla 16:9 o 9:16 sin desbordar jamás el borde).
 
 3. **Acciones de Línea de Tiempo (\`timeline[]\`)**:
-   - \`popIn\`: Efecto Pop-Up con física de resorte (\`easing: "springBouncy"\`).
-   - \`typewriter\`: Escritura progresiva letra por letra para nodos de texto.
-   - \`float\`, \`wiggle\`, \`pulse\`, \`spin\`, \`moveTo\`, \`scaleTo\`.
-   - **Locución TTS clara:** las letras sueltas (como \`vitamina C\`, \`vitamina K\`, \`B12\`, \`D3\`) y siglas (\`LDL\`, \`HDL\`, \`ADN\`) se pausan fonéticamente en \`ttsPronunciationFormatter\`, y las preguntas \`¿...?\` deben tener idealmente \`≤ 12\` palabras (planteo breve + \`.\` + pregunta corta) para conservar siempre la elevación natural al final.
+   - **Entradas soportadas** (OBLIGATORIO usar solo acciones válidas; cualquier nodo con \`initialOpacity: 0\` debe recibir una entrada explícita): \`popIn\`, \`fadeIn\`, \`bounceIn\`, \`zoomIn\`, \`slideInLeft\`, \`slideInRight\`, \`slideInUp\`, \`slideInDown\`, \`flipIn3D\`, \`unfoldWidth\`, \`blurFadeIn\`, \`spiralIn\`.
+   - \`typewriter\`: Escritura progresiva letra por letra para nodos de texto narrativo.
+   - **Movimiento / salida**: \`float\`, \`orbit\`, \`pendulum\`, \`wiggle\`, \`pulse\`, \`neonFlicker\`, \`spin\`, \`moveTo\`, \`scaleTo\`, \`rotateTo\`, \`popOut\`.
+   - **Locución TTS clara:** las letras sueltas (como \`vitamina C\`, \`vitamina K\`, \`B12\`, \`D3\`) y siglas (\`LDL\`, \`HDL\`, \`ADN\`, \`EGCG\`) se pausan fonéticamente en \`ttsPronunciationFormatter\`, y las preguntas \`¿...?\` deben tener idealmente \`≤ 12\` palabras (planteo breve + \`.\` + pregunta corta) para conservar siempre la elevación natural al final.
 `.trim();

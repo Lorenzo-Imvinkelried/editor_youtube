@@ -10,6 +10,7 @@ import { resolveSceneLayout } from '../dsl/layoutResolver';
 import { isSceneLightPaper } from './backgroundRenderer';
 import { evaluateCameraAtTime } from './cameraEvaluator';
 import { renderInfiniteCanvasFrame } from './canvasRenderer';
+import { preloadAllSceneImages } from './imageCache';
 import { evaluateNodesAtTime } from './nodeEvaluator';
 import { resolveSceneOverlaps } from './sceneOverlapSolver';
 
@@ -95,6 +96,25 @@ async function exportDeterministicWebCodecsMp4(params: DeterministicExportParams
     onProgress,
     abortSignal
   } = params;
+
+  // 0. Precargar el 100% de las fotografías reales antes del cuadro 0 para evitar siluetas vacías
+  const imageNodes = resolvedNodes.filter((n) => n.type === 'image');
+  if (imageNodes.length > 0) {
+    onProgress({
+      percent: 0,
+      currentTime: 0,
+      duration,
+      statusText: `Precargando ${imageNodes.length} fotografías reales antes de codificar...`
+    });
+    await preloadAllSceneImages(imageNodes, (done, total) => {
+      onProgress({
+        percent: 0,
+        currentTime: 0,
+        duration,
+        statusText: `Precargando fotografías reales (${done}/${total})...`
+      });
+    });
+  }
 
   // 1. Si hay pista de audio, decodificarla primero en memoria para muxearla con precisión exacta
   let decodedAudioBuffer: AudioBuffer | null = null;

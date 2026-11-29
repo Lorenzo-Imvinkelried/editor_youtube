@@ -111,6 +111,9 @@ export interface DslCanvasNode {
 export type NodeActionType =
   | 'popIn'
   | 'popOut'
+  | 'fadeIn'
+  | 'bounceIn'
+  | 'zoomIn'
   | 'slideInLeft'
   | 'slideInRight'
   | 'slideInUp'

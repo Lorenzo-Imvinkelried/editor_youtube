@@ -68,6 +68,25 @@ export function evaluateNodesAtTime(
           scale = Math.max(0, eased);
           break;
         }
+        case 'bounceIn': {
+          const overshoot = act.params?.overshoot ?? 1.32;
+          const eased = evaluateEasing('springBouncy', rawProgress, overshoot);
+          opacity = clamp(rawProgress * 2.8, 0, 1);
+          scale = Math.max(0, eased);
+          break;
+        }
+        case 'zoomIn': {
+          const eased = evaluateEasing(act.easing || 'easeOutCubic', rawProgress);
+          opacity = clamp(rawProgress * 2.4, 0, 1);
+          scale = lerp(0.55, 1.0, eased);
+          break;
+        }
+        case 'fadeIn': {
+          const eased = evaluateEasing(act.easing || 'easeOutCubic', rawProgress);
+          opacity = eased;
+          if (scale === 0) scale = 1;
+          break;
+        }
         case 'slideInLeft': {
           const eased = evaluateEasing(act.easing || 'easeOutCubic', rawProgress);
           opacity = clamp(rawProgress * 2.2, 0, 1);
@@ -201,6 +220,16 @@ export function evaluateNodesAtTime(
             const amount = act.params?.scaleAmount ?? 0.08;
             const speed = act.params?.speed ?? 3.5;
             scale *= 1 + Math.sin(elapsed * speed) * amount;
+          }
+          break;
+        }
+        default: {
+          // Resguardo defensivo: si un DSL externo/LLM usa una acción de entrada desconocida
+          // sobre un nodo oculto, revelarlo limpiamente en vez de dejarlo invisible todo el video.
+          if (opacity <= 0.01 || scale <= 0.01) {
+            const eased = evaluateEasing(act.easing || 'easeOutCubic', rawProgress);
+            opacity = Math.max(opacity, clamp(rawProgress * 2.5, 0, 1));
+            scale = Math.max(scale, eased);
           }
           break;
         }

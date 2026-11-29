@@ -123,3 +123,78 @@ function loadImageByDirectUrl(cleanUrl: string): CachedImageEntry {
   img.src = cleanUrl;
   return entry;
 }
+
+/**
+ * Precarga todas las fotografías de una escena en lotes controlados antes de exportar a MP4
+ * para garantizar que ningún fotograma salga con silueta de carga mientras corre el render offline.
+ */
+export async function preloadAllSceneImages(
+  imageSources: Array<{ src?: string; imageQuery?: string }>,
+  onProgress?: (loaded: number, total: number) => void
+): Promise<{ loaded: number; failed: number }> {
+  const uniqueSources: Array<{ src?: string; imageQuery?: string }> = [];
+  const seen = new Set<string>();
+
+  for (const item of imageSources) {
+    const key = (item.src?.trim() || `query:${item.imageQuery?.trim().toLowerCase() || ''}`).trim();
+    if (!key || key === 'query:' || seen.has(key)) continue;
+    seen.add(key);
+    uniqueSources.push(item);
+  }
+
+  const total = uniqueSources.length;
+  if (total === 0) return { loaded: 0, failed: 0 };
+
+  let completed = 0;
+  let loaded = 0;
+  let failed = 0;
+  let nextIdx = 0;
+  const CONCURRENCY = 6;
+  const PER_IMAGE_TIMEOUT_MS = 12_000;
+
+  const waitSingle = (item: { src?: string; imageQuery?: string }): Promise<void> =>
+    new Promise((resolve) => {
+      const entry = getOrLoadCanvasImage(item.src, item.imageQuery);
+      if (!entry || entry.status === 'loaded' || entry.status === 'error') {
+        if (entry?.status === 'loaded') loaded++;
+        else failed++;
+        completed++;
+        onProgress?.(completed, total);
+        resolve();
+        return;
+      }
+
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        unsubscribe();
+        const latest = getOrLoadCanvasImage(item.src, item.imageQuery);
+        if (latest?.status === 'loaded') loaded++;
+        else failed++;
+        completed++;
+        onProgress?.(completed, total);
+        resolve();
+      };
+
+      const unsubscribe = subscribeToImageLoads(() => {
+        const latest = getOrLoadCanvasImage(item.src, item.imageQuery);
+        if (!latest || latest.status === 'loaded' || latest.status === 'error') {
+          done();
+        }
+      });
+
+      const timer = setTimeout(done, PER_IMAGE_TIMEOUT_MS);
+    });
+
+  const workers = Array.from({ length: Math.min(CONCURRENCY, total) }, async () => {
+    while (nextIdx < total) {
+      const idx = nextIdx++;
+      await waitSingle(uniqueSources[idx]);
+    }
+  });
+
+  await Promise.all(workers);
+  return { loaded, failed };
+}
