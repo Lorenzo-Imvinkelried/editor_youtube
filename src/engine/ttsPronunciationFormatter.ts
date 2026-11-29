@@ -60,7 +60,7 @@ const SPELLED_ACRONYMS_ES: Record<string, string> = {
   ARN: 'A, R, N',
   IMC: 'I, M, C',
   ATP: 'A, T, P',
-  EGCG: 'E, G, C, G',
+  EGCG: 'E, Ge, Ce, Ge',
   EPA: 'E, P, A',
   DHA: 'D, H, A',
   ALA: 'A, L, A',
