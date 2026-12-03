@@ -73,16 +73,18 @@ const SPECIFIC_PHOTO_SUBJECTS = [
 function extractScenes(scene) {
   const nodeMap = new Map(scene.nodes.map((n) => [n.id, n]));
   const imageNodes = scene.nodes.filter((n) => n.type === 'image');
+  const results = [];
+  let runningIndex = 1;
 
-  return imageNodes.map((imgNode, index) => {
+  for (const imgNode of imageNodes) {
     const prefix = imgNode.id.replace(/-visual$/, '');
     const titleNode = nodeMap.get(`${prefix}-titulo`);
     const subNode = nodeMap.get(`${prefix}-subtitulo`);
     const url = imgNode.src || '';
     const fileName = decodeURIComponent(url.split('?')[0].split('/').pop() || '');
 
-    return {
-      index: index + 1,
+    results.push({
+      index: runningIndex++,
       prefix,
       visualId: imgNode.id,
       title: titleNode?.text || imgNode.label || '',
@@ -92,8 +94,30 @@ function extractScenes(scene) {
       imageQuery: imgNode.imageQuery || '',
       src: url,
       fileName
-    };
-  });
+    });
+
+    if (Array.isArray(imgNode.photoStack) && imgNode.photoStack.length > 0) {
+      for (let sIdx = 0; sIdx < imgNode.photoStack.length; sIdx++) {
+        const stacked = imgNode.photoStack[sIdx];
+        const stackUrl = stacked.src || '';
+        const stackFile = decodeURIComponent(stackUrl.split('?')[0].split('/').pop() || '');
+        results.push({
+          index: runningIndex++,
+          prefix: `${prefix}-stack${sIdx + 1}`,
+          visualId: `${imgNode.id}#stack${sIdx + 1}`,
+          title: `[STACK #${sIdx + 1}] ${stacked.label || titleNode?.text || imgNode.label || ''}`,
+          subtitle: titleNode?.subtitle || '',
+          narration: subNode?.text || '',
+          caption: stacked.label || imgNode.label || '',
+          imageQuery: stacked.imageQuery || '',
+          src: stackUrl,
+          fileName: stackFile
+        });
+      }
+    }
+  }
+
+  return results;
 }
 
 function evaluateSceneCoherence(item) {

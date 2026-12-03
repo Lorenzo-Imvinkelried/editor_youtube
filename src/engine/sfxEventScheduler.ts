@@ -6,6 +6,7 @@
 
 import { DslCanvasNode, DslScene } from '../dsl/dslTypes';
 import { clamp } from '../shared/math';
+import { getIntroTourWindow } from './introTourEvaluator';
 import { computePhotoStackDropTimings } from './photoStackRenderer';
 
 export type FoleyCategory = 'pencil' | 'paper';
@@ -70,13 +71,18 @@ export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
     maxDuration?: number;
   }> = [];
 
-  // 1. Eventos de lápiz / marcador al trazar la línea guía entre nodos (sincronizados a la duración del viaje)
+  const sortedCam = [...scene.cameraTrack].sort((a, b) => a.at - b.at);
+  const tourWin = getIntroTourWindow(scene.introTour, sortedCam);
+  const introEndAt = tourWin ? tourWin.endAt : 0;
+  const firstPencilIndex = tourWin ? Math.max(1, tourWin.landingShotIndex + 1) : 1;
+
+  // 1. Eventos de lápiz / marcador al trazar la línea guía entre nodos (jamás durante el vuelo aéreo)
   if (cfg.pencilOnTravel !== false && scene.motionChoreography?.showGuidePath) {
-    const sortedCam = [...scene.cameraTrack].sort((a, b) => a.at - b.at);
     const dynamicRhythm = Boolean(scene.motionChoreography?.dynamicRhythm);
-    for (let i = 1; i < sortedCam.length; i++) {
+    for (let i = firstPencilIndex; i < sortedCam.length; i++) {
       const prev = sortedCam[i - 1];
       const curr = sortedCam[i];
+      if (curr.at < introEndAt - 0.05) continue;
       if (curr.transitionStyle === 'stack') continue;
       const dist = Math.hypot(
         (curr.x ?? 0) - (prev.x ?? 0),
@@ -99,7 +105,7 @@ export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
     }
   }
 
-  // 2. Eventos de hoja / tarjeta deslizándose al entrar fotos o caer imágenes de una pila
+  // 2. Eventos de hoja / tarjeta deslizándose al entrar fotos o caer imágenes de una pila (tras aterrizar)
   if (cfg.paperOnDrop !== false) {
     const imageNodesById = new Map<string, DslCanvasNode>();
     for (const node of scene.nodes) {
@@ -114,6 +120,7 @@ export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
       if (!IMAGE_DROP_ACTIONS.has(act.action)) continue;
       if (!imageNodesById.has(act.targetId) || handledBaseNodes.has(act.targetId)) continue;
       handledBaseNodes.add(act.targetId);
+      if (act.at < introEndAt - 0.05) continue;
       rawEvents.push({
         at: Math.max(0.05, act.at + 0.05),
         category: 'paper',
@@ -125,6 +132,7 @@ export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
       if (!node.photoStack || node.photoStack.length === 0) continue;
       const drops = computePhotoStackDropTimings(node, scene);
       for (const drop of drops) {
+        if (drop.dropAt < introEndAt - 0.05) continue;
         rawEvents.push({
           at: Math.max(0.05, drop.dropAt + 0.03),
           category: 'paper',

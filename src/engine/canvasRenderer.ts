@@ -93,9 +93,10 @@ export function renderInfiniteCanvasFrame(
   ctx.rotate(degToRad(-camera.rotation));
   ctx.translate(-effectiveCamX, -effectiveCamY);
 
-  // 2.5 Línea guía punteada animada conectando el viaje de cámara debajo de las tarjetas (O(1) sin recalcular)
+  // 2.5 Línea guía punteada animada (desactivada durante el vuelo aéreo de intro porque aún no recorrió el mapa)
   if (
-    (scene.motionChoreography?.showGuidePath || camera.introTourActive) &&
+    !camera.introTourActive &&
+    scene.motionChoreography?.showGuidePath &&
     camera.framedTrack &&
     camera.framedTrack.length >= 2
   ) {
@@ -137,7 +138,27 @@ export function renderInfiniteCanvasFrame(
       }
     }
 
-    if (item.opacity <= 0.01 || item.scale <= 0.01) continue;
+    // Marco editorial punteado reservando el espacio exacto de la fotografía durante el aterrizaje
+    if (item.node.type === 'image' && (item.placeholderFrameOpacity ?? 0) > 0.01) {
+      const baseParallax = item.node.z * 0.1;
+      const baseX = item.node.x + (effectiveCamX - item.node.x) * -baseParallax;
+      const baseY = item.node.y + (effectiveCamY - item.node.y) * -baseParallax;
+      if (
+        Math.abs(baseX - effectiveCamX) <= cullRadiusWorldX &&
+        Math.abs(baseY - effectiveCamY) <= cullRadiusWorldY
+      ) {
+        drawDashedPhotoPlaceholderFrame(
+          ctx,
+          item.node,
+          baseX,
+          baseY,
+          item.placeholderFrameOpacity ?? 0.92,
+          lightPaper
+        );
+      }
+    }
+
+    if (item.hidePhotoContent || item.opacity <= 0.01 || item.scale <= 0.01) continue;
 
     const parallaxFactor = item.node.z * 0.1;
     const parallaxOffsetX = (effectiveCamX - item.x) * -parallaxFactor;
@@ -168,7 +189,8 @@ export function renderInfiniteCanvasFrame(
       item.node.id === selectedNodeId,
       lightPaper,
       scene,
-      youtubeOptions.currentTime
+      youtubeOptions.currentTime,
+      !camera.introTourActive
     );
   }
   ctx.restore();
@@ -207,6 +229,90 @@ export function renderInfiniteCanvasFrame(
       clipToVideoFrame ? { ...youtubeOptions, dimOutsideFrame: false } : youtubeOptions
     );
   }
+
+  ctx.restore();
+}
+
+/**
+ * Dibuja un marco editorial vintage de líneas punteadas con esquineros sutiles en la posición
+ * de reposo de la fotografía, reservando su espacio mientras aterriza la cámara antes de que
+ * comience la narración y entre la imagen real.
+ */
+function drawDashedPhotoPlaceholderFrame(
+  ctx: CanvasRenderingContext2D,
+  node: DslCanvasNode,
+  renderX: number,
+  renderY: number,
+  opacity: number,
+  isLightPaper: boolean
+): void {
+  const halfW = node.width * 0.5;
+  const halfH = node.height * 0.5;
+  const rot = node.initialRotation ?? 0;
+
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  ctx.translate(renderX, renderY);
+  if (Math.abs(rot) > 0.05) {
+    ctx.rotate(degToRad(rot));
+  }
+
+  // Suave veladura de espacio reservado sobre el papel antiguo
+  ctx.fillStyle = isLightPaper
+    ? 'rgba(155, 134, 102, 0.08)'
+    : 'rgba(148, 163, 184, 0.08)';
+  ctx.fillRect(-halfW, -halfH, node.width, node.height);
+
+  // Marco exterior en línea punteada estilo recorte de archivo
+  ctx.strokeStyle = isLightPaper
+    ? 'rgba(92, 72, 48, 0.72)'
+    : 'rgba(203, 213, 225, 0.72)';
+  ctx.lineWidth = 2.8;
+  ctx.lineCap = 'round';
+  ctx.setLineDash([12, 9]);
+  ctx.strokeRect(-halfW, -halfH, node.width, node.height);
+
+  // Borde interior sutil evocando la ventana de la Polaroid
+  const padSide = 15;
+  const padTop = 15;
+  const padBottom = node.label ? 48 : 18;
+  ctx.strokeStyle = isLightPaper
+    ? 'rgba(92, 72, 48, 0.24)'
+    : 'rgba(203, 213, 225, 0.24)';
+  ctx.lineWidth = 1.4;
+  ctx.setLineDash([6, 7]);
+  ctx.strokeRect(
+    -halfW + padSide,
+    -halfH + padTop,
+    Math.max(20, node.width - padSide * 2),
+    Math.max(20, node.height - padTop - padBottom)
+  );
+
+  // Cuatro esquineros sólidos tipo álbum fotográfico de archivo
+  const cornerLen = 22;
+  ctx.setLineDash([]);
+  ctx.strokeStyle = isLightPaper
+    ? 'rgba(84, 62, 38, 0.85)'
+    : 'rgba(226, 232, 240, 0.85)';
+  ctx.lineWidth = 3.2;
+  ctx.beginPath();
+  // Superior izquierda
+  ctx.moveTo(-halfW, -halfH + cornerLen);
+  ctx.lineTo(-halfW, -halfH);
+  ctx.lineTo(-halfW + cornerLen, -halfH);
+  // Superior derecha
+  ctx.moveTo(halfW - cornerLen, -halfH);
+  ctx.lineTo(halfW, -halfH);
+  ctx.lineTo(halfW, -halfH + cornerLen);
+  // Inferior derecha
+  ctx.moveTo(halfW, halfH - cornerLen);
+  ctx.lineTo(halfW, halfH);
+  ctx.lineTo(halfW - cornerLen, halfH);
+  // Inferior izquierda
+  ctx.moveTo(-halfW + cornerLen, halfH);
+  ctx.lineTo(-halfW, halfH);
+  ctx.lineTo(-halfW, halfH - cornerLen);
+  ctx.stroke();
 
   ctx.restore();
 }
@@ -282,7 +388,8 @@ function drawSingleCanvasNode(
   isSelected: boolean,
   isLightPaper: boolean,
   scene: DslScene,
-  timeSeconds: number
+  timeSeconds: number,
+  allowPhotoStack: boolean
 ): void {
   const { node, scale, scaleX, scaleY, rotation, opacity, textRevealProgress } = evaluated;
 
@@ -296,7 +403,7 @@ function drawSingleCanvasNode(
     drawRichTextNode(ctx, node, textRevealProgress, isSelected, isLightPaper);
   } else if (node.type === 'image') {
     drawVintagePrintedPhotograph(ctx, node, isSelected, opacity);
-    if (node.photoStack && node.photoStack.length > 0) {
+    if (allowPhotoStack && node.photoStack && node.photoStack.length > 0) {
       renderNodePhotoStackOverlay(ctx, node, scene, timeSeconds, opacity);
     }
   } else {

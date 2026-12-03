@@ -316,8 +316,10 @@ export function guardFrameBounds(
   });
 
   if (
-    localCluster.some((item) =>
-      item.activeActions.some((act) => TRANSIENT_ENTRANCE_ACTIONS.has(act))
+    localCluster.some(
+      (item) =>
+        (item.placeholderFrameOpacity ?? 0) > 0.01 ||
+        item.activeActions.some((act) => TRANSIENT_ENTRANCE_ACTIONS.has(act))
     )
   ) {
     return { x: camX, y: camY, zoom: camZoom };

@@ -12,6 +12,73 @@ import { VideoProjectBundle } from './projectTypes';
 const INDEX_STORAGE_KEY = 'infinite_editor.project_index.v7';
 const PROJECT_KEY_PREFIX = 'infinite_editor.project_bundle.v7.';
 
+export interface SaveProjectResult {
+  saved: boolean;
+  quotaExceeded: boolean;
+  warning?: string;
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (!(err instanceof DOMException)) return false;
+  return (
+    err.name === 'QuotaExceededError' ||
+    err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    err.code === 22 ||
+    err.code === 1014
+  );
+}
+
+/**
+ * Libera claves heredadas de versiones anteriores (v1–v6) si `localStorage` alcanza su cuota.
+ */
+function pruneLegacyLocalStorageVersions(): number {
+  let removed = 0;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      if (
+        /^infinite_editor\.project_(index|bundle)\.v[1-6](\.|$)/.test(key)
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      localStorage.removeItem(key);
+      removed++;
+    }
+  } catch {
+    // Ignorar errores de acceso al almacenamiento
+  }
+  return removed;
+}
+
+function safeLocalStorageSetItem(key: string, value: string): SaveProjectResult {
+  try {
+    localStorage.setItem(key, value);
+    return { saved: true, quotaExceeded: false };
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      const pruned = pruneLegacyLocalStorageVersions();
+      if (pruned > 0) {
+        try {
+          localStorage.setItem(key, value);
+          return { saved: true, quotaExceeded: false };
+        } catch {
+          // Sigue lleno incluso tras limpiar versiones viejas
+        }
+      }
+      const warning =
+        'Límite de almacenamiento del navegador (localStorage) alcanzado. Los cambios siguen activos en memoria, pero exportá el JSON para respaldar el proyecto.';
+      console.warn('[projectRepository]', warning, err);
+      return { saved: false, quotaExceeded: true, warning };
+    }
+    console.warn('[projectRepository] No se pudo guardar en localStorage:', err);
+    return { saved: false, quotaExceeded: false };
+  }
+}
+
 export function loadAllIsolatedProjects(): VideoProjectBundle[] {
   try {
     const rawIndex = localStorage.getItem(INDEX_STORAGE_KEY);
@@ -73,7 +140,7 @@ export function loadAllIsolatedProjects(): VideoProjectBundle[] {
   }
 }
 
-export function saveSingleIsolatedProject(bundle: VideoProjectBundle): void {
+export function saveSingleIsolatedProject(bundle: VideoProjectBundle): SaveProjectResult {
   const updatedBundle: VideoProjectBundle = {
     ...bundle,
     manifest: {
@@ -81,15 +148,43 @@ export function saveSingleIsolatedProject(bundle: VideoProjectBundle): void {
       updatedAt: new Date().toISOString()
     }
   };
-  localStorage.setItem(`${PROJECT_KEY_PREFIX}${bundle.manifest.id}`, JSON.stringify(updatedBundle));
+  return safeLocalStorageSetItem(
+    `${PROJECT_KEY_PREFIX}${bundle.manifest.id}`,
+    JSON.stringify(updatedBundle)
+  );
 }
 
-export function saveAllIsolatedProjects(bundles: VideoProjectBundle[]): void {
+export function saveAllIsolatedProjects(bundles: VideoProjectBundle[]): SaveProjectResult {
   const ids = bundles.map((b) => b.manifest.id);
-  localStorage.setItem(INDEX_STORAGE_KEY, JSON.stringify(ids));
-  for (const bundle of bundles) {
-    saveSingleIsolatedProject(bundle);
+  let lastWarning: string | undefined;
+  let anyQuotaExceeded = false;
+  let allSaved = true;
+
+  const indexResult = safeLocalStorageSetItem(INDEX_STORAGE_KEY, JSON.stringify(ids));
+  if (!indexResult.saved) {
+    allSaved = false;
+    if (indexResult.quotaExceeded) {
+      anyQuotaExceeded = true;
+      lastWarning = indexResult.warning;
+    }
   }
+
+  for (const bundle of bundles) {
+    const res = saveSingleIsolatedProject(bundle);
+    if (!res.saved) {
+      allSaved = false;
+      if (res.quotaExceeded) {
+        anyQuotaExceeded = true;
+        lastWarning = res.warning;
+      }
+    }
+  }
+
+  return {
+    saved: allSaved,
+    quotaExceeded: anyQuotaExceeded,
+    warning: lastWarning
+  };
 }
 
 export function createIsolatedProjectBundle(name: string, description: string): VideoProjectBundle {

@@ -1,11 +1,13 @@
 /**
  * Responsabilidad Única: Visor central del Canvas Cuasi Infinito con Simulador de Pantalla de YouTube
  * perfectamente centrado y redimensionado automáticamente con ResizeObserver.
+ * Se suscribe directamente a `PlaybackClock` para dibujar a 60 FPS sin re-renderizar React.
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, Image as ImageIcon, Lock, RotateCcw, Unlock } from 'lucide-react';
 import {
+  DslCanvasNode,
   DslFixedSubtitlesConfig,
   DslFoleySfxConfig,
   DslIntroTourConfig,
@@ -13,26 +15,25 @@ import {
   DslScene,
   YouTubeAspectPreset
 } from '../../dsl/dslTypes';
-import { CameraState } from '../../engine/cameraEvaluator';
 import {
   hitTestCanvasNode,
   renderInfiniteCanvasFrame,
   ViewportTransformOverride
 } from '../../engine/canvasRenderer';
+import { EvaluatedFrameState, evaluateSceneFrameAtTime } from '../../engine/frameEvaluator';
 import {
   preloadSceneAerialThumbnails,
   subscribeToImageLoads
 } from '../../engine/imageCache';
-import { EvaluatedCanvasNode } from '../../engine/nodeEvaluator';
 import { collectAllSceneImageSources } from '../../engine/photoStackRenderer';
+import { PlaybackClock } from '../../engine/playbackClock';
 import { CameraChoreographyPopover } from './CameraChoreographyPopover';
 
 interface InfiniteCanvasViewportProps {
   projectTitle: string;
-  currentTime: number;
+  playbackClock: PlaybackClock;
   scene: DslScene;
-  evaluatedNodes: EvaluatedCanvasNode[];
-  camera: CameraState;
+  resolvedNodes: DslCanvasNode[];
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string | null) => void;
   onUpdateCameraDirectives: (
@@ -44,12 +45,22 @@ interface InfiniteCanvasViewportProps {
   onPlayFromStart: () => void;
 }
 
+const CANVAS_LOCK_STORAGE_KEY = 'infinite_editor.canvas_locked';
+
+function readInitialCanvasLock(): boolean {
+  try {
+    const saved = localStorage.getItem(CANVAS_LOCK_STORAGE_KEY);
+    return saved === null ? true : saved === 'true';
+  } catch {
+    return true;
+  }
+}
+
 export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
   projectTitle,
-  currentTime,
+  playbackClock,
   scene,
-  evaluatedNodes,
-  camera,
+  resolvedNodes,
   selectedNodeId,
   onSelectNode,
   onUpdateCameraDirectives,
@@ -57,6 +68,7 @@ export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const lastFrameRef = useRef<EvaluatedFrameState | null>(null);
 
   const [viewportSize, setViewportSize] = useState({ width: 1200, height: 700 });
   const [imageLoadTick, setImageLoadTick] = useState(0);
@@ -71,14 +83,69 @@ export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
   });
   const [dimOutsideFrame, setDimOutsideFrame] = useState<boolean>(true);
   const [showPlayerChrome, setShowPlayerChrome] = useState<boolean>(true);
-  const [isCanvasLocked, setIsCanvasLocked] = useState<boolean>(() => {
-    const saved = localStorage.getItem('infinite_editor.canvas_locked');
-    return saved === null ? true : saved === 'true';
-  });
+  const [isCanvasLocked, setIsCanvasLocked] = useState<boolean>(readInitialCanvasLock);
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
 
   const aspectRatio: YouTubeAspectPreset = scene.aspectRatio === '9:16' ? '9:16' : '16:9';
+
+  // Mantener los parámetros de dibujo siempre frescos sin re-suscribir el reloj 60 FPS
+  const renderInputsRef = useRef({
+    viewportSize,
+    scene,
+    resolvedNodes,
+    selectedNodeId,
+    manualOverride,
+    aspectRatio,
+    dimOutsideFrame,
+    showPlayerChrome,
+    projectTitle
+  });
+  renderInputsRef.current = {
+    viewportSize,
+    scene,
+    resolvedNodes,
+    selectedNodeId,
+    manualOverride,
+    aspectRatio,
+    dimOutsideFrame,
+    showPlayerChrome,
+    projectTitle
+  };
+
+  const drawFrameAtTime = useCallback((timeSeconds: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const inputs = renderInputsRef.current;
+    const frameState = evaluateSceneFrameAtTime(inputs.scene, inputs.resolvedNodes, timeSeconds);
+    lastFrameRef.current = frameState;
+
+    const dpr = window.devicePixelRatio || 1;
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    renderInfiniteCanvasFrame(
+      ctx,
+      inputs.viewportSize.width,
+      inputs.viewportSize.height,
+      inputs.scene,
+      frameState.evaluatedNodes,
+      frameState.camera,
+      inputs.selectedNodeId,
+      inputs.manualOverride,
+      {
+        aspectRatio: inputs.aspectRatio,
+        dimOutsideFrame: inputs.dimOutsideFrame,
+        showPlayerChrome: inputs.showPlayerChrome,
+        currentTime: timeSeconds,
+        duration: inputs.scene.duration,
+        projectTitle: inputs.projectTitle
+      }
+    );
+    ctx.restore();
+  }, []);
 
   // Observar cambios de tamaño del contenedor para mantener el cuadro de YouTube 100% centrado
   useEffect(() => {
@@ -173,47 +240,26 @@ export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
     }
   }, [viewportSize]);
 
+  // Suscripción imperativa al reloj de 60 FPS (cero re-renders de React durante la reproducción)
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    return playbackClock.subscribe(drawFrameAtTime);
+  }, [playbackClock, drawFrameAtTime]);
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const dpr = window.devicePixelRatio || 1;
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    renderInfiniteCanvasFrame(
-      ctx,
-      viewportSize.width,
-      viewportSize.height,
-      scene,
-      evaluatedNodes,
-      camera,
-      selectedNodeId,
-      manualOverride,
-      {
-        aspectRatio,
-        dimOutsideFrame,
-        showPlayerChrome,
-        currentTime,
-        duration: scene.duration,
-        projectTitle
-      }
-    );
-    ctx.restore();
+  // Redibujar inmediatamente cuando cambia la escena, el tamaño, una imagen o controles estando en pausa
+  useEffect(() => {
+    drawFrameAtTime(playbackClock.getTime());
   }, [
+    playbackClock,
+    drawFrameAtTime,
     viewportSize,
     imageLoadTick,
     scene,
-    evaluatedNodes,
-    camera,
+    resolvedNodes,
     selectedNodeId,
     manualOverride,
     aspectRatio,
     dimOutsideFrame,
     showPlayerChrome,
-    currentTime,
     projectTitle
   ]);
 
@@ -225,13 +271,17 @@ export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
     const clickX = e.clientX - rect.left;
     const clickY = e.clientY - rect.top;
 
+    const frameState =
+      lastFrameRef.current ??
+      evaluateSceneFrameAtTime(scene, resolvedNodes, playbackClock.getTime());
+
     const hit = hitTestCanvasNode(
       clickX,
       clickY,
       rect.width,
       rect.height,
-      evaluatedNodes,
-      camera,
+      frameState.evaluatedNodes,
+      frameState.camera,
       manualOverride,
       aspectRatio
     );
@@ -275,7 +325,11 @@ export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
   const toggleCanvasLock = () => {
     setIsCanvasLocked((prev) => {
       const next = !prev;
-      localStorage.setItem('infinite_editor.canvas_locked', String(next));
+      try {
+        localStorage.setItem(CANVAS_LOCK_STORAGE_KEY, String(next));
+      } catch {
+        // Ignorar si el almacenamiento del navegador está lleno o restringido
+      }
       if (next) {
         setIsDragging(false);
         onSelectNode(null);

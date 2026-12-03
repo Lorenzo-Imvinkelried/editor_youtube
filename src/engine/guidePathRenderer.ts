@@ -8,6 +8,7 @@ import { DslCameraKeyframe, DslScene, GuideTravelerStyle } from '../dsl/dslTypes
 import { clamp } from '../shared/math';
 import { isSceneLightPaper } from './backgroundRenderer';
 import { CameraState } from './cameraEvaluator';
+import { getIntroTourWindow } from './introTourEvaluator';
 
 const MIN_TRAVEL_DIST_FOR_GUIDE = 110;
 
@@ -22,10 +23,10 @@ interface SegmentGeometry {
 
 /**
  * Renderiza el trazado punteado de conexión debajo de las tarjetas del canvas.
- * - Los tramos ya recorridos quedan como rastro sutil de tinta.
- * - El tramo actualmente en tránsito se dibuja progresivamente al ritmo del viaje de cámara,
- *   liderado por un lápiz dibujando, avioncito de papel, punto luminoso o flecha.
- * - Durante el Intro Flythrough ilumina toda la hoja de ruta del mapa.
+ * - Durante el vuelo aéreo de intro (`introTourActive`) NO dibuja ningún trazo de lápiz,
+ *   porque el recorrido todavía no pasó por esos nodos.
+ * - Al aterrizar y avanzar de un nodo al siguiente, los tramos recorridos quedan como rastro
+ *   sutil y el tramo activo se dibuja en vivo liderado por el lápiz/viajero.
  */
 export function renderAnimatedGuidePath(
   ctx: CanvasRenderingContext2D,
@@ -33,8 +34,10 @@ export function renderAnimatedGuidePath(
   camera: CameraState,
   scene: DslScene
 ): void {
-  const showPath =
-    Boolean(scene.motionChoreography?.showGuidePath) || Boolean(camera.introTourActive);
+  if (camera.introTourActive) {
+    return;
+  }
+  const showPath = Boolean(scene.motionChoreography?.showGuidePath);
   if (!showPath || framedTrack.length < 2) {
     return;
   }
@@ -55,33 +58,13 @@ export function renderAnimatedGuidePath(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // Modo 1: Durante el Intro Flythrough mostrar toda la ruta conectando los capítulos del mapa
-  if (camera.introTourActive) {
-    const tourAlpha = clamp((camera.introTourMapReveal ?? 0.8) * 0.55, 0, 0.55);
-    if (tourAlpha > 0.02) {
-      ctx.strokeStyle = strokeColor;
-      ctx.globalAlpha = tourAlpha;
-      ctx.lineWidth = baseLineWidth * 1.15;
-      ctx.setLineDash([dashOn * 1.2, dashOff * 1.1]);
-
-      for (let i = 1; i < framedTrack.length; i++) {
-        const seg = buildSegment(framedTrack[i - 1], framedTrack[i], i);
-        if (!seg) continue;
-        ctx.beginPath();
-        ctx.moveTo(seg.x0, seg.y0);
-        ctx.quadraticCurveTo(seg.cx, seg.cy, seg.x1, seg.y1);
-        ctx.stroke();
-      }
-    }
-    ctx.restore();
-    return;
-  }
-
-  // Modo 2: Durante la reproducción normal, dibujar rastro previo sutil + tramo activo en vivo
+  // Dibujar únicamente tramos a partir del primer nodo visual donde aterrizó la intro aérea
+  const tourWin = getIntroTourWindow(scene.introTour, framedTrack);
+  const firstSegmentIndex = tourWin ? Math.max(1, tourWin.landingShotIndex + 1) : 1;
   const activeIdx = camera.activeShotIndex ?? 0;
   const travelProgress = clamp(camera.travelProgress ?? 1, 0, 1);
 
-  for (let i = 1; i <= Math.min(activeIdx, framedTrack.length - 1); i++) {
+  for (let i = firstSegmentIndex; i <= Math.min(activeIdx, framedTrack.length - 1); i++) {
     const prevKf = framedTrack[i - 1];
     const currKf = framedTrack[i];
     if (currKf.transitionStyle === 'stack') continue;

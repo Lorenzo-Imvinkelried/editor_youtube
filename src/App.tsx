@@ -1,10 +1,11 @@
 /**
  * Responsabilidad Única: Orquestar la interfaz simplificada del editor donde el
  * Simulador de Pantalla de YouTube sobre el Canvas Infinito es el centro absoluto,
- * sincronizando el reloj a 60 FPS con la pista de audio y el exportador MP4.
+ * sincronizando el reloj determinista (`PlaybackClock`) con audio, Foley y exportador MP4
+ * sin provocar re-renders globales de React a 60 FPS.
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { compileUserPromptToDsl } from './ai/promptToDslEngine';
 import {
   BackgroundPresetStyle,
@@ -25,8 +26,6 @@ import {
   hydrateAllProjectsAudio,
   persistAudioFromUrl
 } from './engine/audioPersistenceStore';
-import { isSceneLightPaper } from './engine/backgroundRenderer';
-import { evaluateCameraAtTime } from './engine/cameraEvaluator';
 import {
   installFoleyAutoUnlock,
   loadFoleySfxLibrary,
@@ -34,8 +33,8 @@ import {
   syncFoleyWithTimeline,
   unlockFoleyAudioContext
 } from './engine/foleySfxEngine';
-import { applyIntroTourNodePreview } from './engine/introTourEvaluator';
-import { evaluateNodesAtTime } from './engine/nodeEvaluator';
+import { evaluateSceneFrameAtTime } from './engine/frameEvaluator';
+import { PlaybackClock } from './engine/playbackClock';
 import { resolveSceneOverlaps } from './engine/sceneOverlapSolver';
 import {
   createIsolatedProjectBundle,
@@ -57,17 +56,51 @@ import { TimelinePanel } from './ui/timeline-panel/TimelinePanel';
 export const App: React.FC = () => {
   const [projects, setProjects] = useState<VideoProjectBundle[]>(() => loadAllIsolatedProjects());
   const [activeProjectId, setActiveProjectId] = useState<string>(() => projects[0]?.manifest.id || '');
-  const [currentTime, setCurrentTime] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [promptModalTab, setPromptModalTab] = useState<'copy-prompt' | 'paste-json' | null>(null);
   const [audioModalTab, setAudioModalTab] = useState<AudioModalTab | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
   const [isImageSearchModalOpen, setIsImageSearchModalOpen] = useState<boolean>(false);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+
+  const playbackClock = useMemo(() => new PlaybackClock(), []);
 
   const activeProject = useMemo(
     () => projects.find((p) => p.manifest.id === activeProjectId) || projects[0],
     [projects, activeProjectId]
+  );
+
+  // Referencias sincronizadas para evitar cierres obsoletos y efectos dentro de updaters de React
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const activeProjectRef = useRef(activeProject);
+  activeProjectRef.current = activeProject;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const isExportModalOpenRef = useRef(isExportModalOpen);
+  isExportModalOpenRef.current = isExportModalOpen;
+
+  const syncMediaAtTime = useCallback((timeSeconds: number) => {
+    const scene = activeProjectRef.current?.scene;
+    if (!scene) return;
+    const activePlay = isPlayingRef.current && !isExportModalOpenRef.current;
+    projectAudioController.syncWithTimeline(
+      scene.audioTrack,
+      activePlay,
+      timeSeconds,
+      scene.musicTrack
+    );
+    syncFoleyWithTimeline(scene, activePlay, timeSeconds);
+  }, []);
+
+  const resetClockTo = useCallback(
+    (timeSeconds: number) => {
+      playbackClock.setTime(timeSeconds);
+      playbackClock.emit();
+      syncMediaAtTime(timeSeconds);
+    },
+    [playbackClock, syncMediaAtTime]
   );
 
   // Restaurar desde IndexedDB los audios (voz y música) guardados para que sobrevivan F5
@@ -75,8 +108,12 @@ export const App: React.FC = () => {
     let cancelled = false;
     hydrateAllProjectsAudio(projects).then(({ bundles, changed }) => {
       if (!cancelled && changed) {
+        projectsRef.current = bundles;
         setProjects(bundles);
-        saveAllIsolatedProjects(bundles);
+        const result = saveAllIsolatedProjects(bundles);
+        if (result.quotaExceeded && result.warning) {
+          setStorageWarning(result.warning);
+        }
       }
     });
     return () => {
@@ -86,55 +123,44 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Reloj determinista a 60 FPS
-  useEffect(() => {
-    if (!isPlaying || !activeProject) return;
-
-    let animationFrameId: number;
-    let lastTimestamp = performance.now();
-
-    const tick = (now: number) => {
-      const deltaSeconds = (now - lastTimestamp) / 1000;
-      lastTimestamp = now;
-
-      setCurrentTime((prev) => {
-        const next = prev + deltaSeconds;
-        if (next > activeProject.scene.duration) {
-          projectAudioController.forceSeek(0);
-          return 0;
-        }
-        return next;
-      });
-
-      animationFrameId = requestAnimationFrame(tick);
-    };
-
-    animationFrameId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(animationFrameId);
-  }, [isPlaying, activeProject]);
-
   // Desbloquear Web Audio en el primer clic/tecla y precargar las muestras de public/sfx/
   useEffect(() => {
     installFoleyAutoUnlock();
     void loadFoleySfxLibrary();
   }, []);
 
-  // Sincronizar pista de voz, música instrumental y sonidos Foley (lápiz/papel) con el reloj
+  // Reloj determinista a 60 FPS fuera del estado de React (cero re-renders globales durante reproducción)
   useEffect(() => {
-    const activePlay = isPlaying && !isExportModalOpen;
-    projectAudioController.syncWithTimeline(
-      activeProject.scene.audioTrack,
-      activePlay,
-      currentTime,
-      activeProject.scene.musicTrack
-    );
-    syncFoleyWithTimeline(activeProject.scene, activePlay, currentTime);
-  }, [
-    activeProject.scene,
-    isPlaying,
-    isExportModalOpen,
-    currentTime
-  ]);
+    if (!isPlaying || isExportModalOpen || !activeProject) return;
+
+    let animationFrameId: number;
+    let lastTimestamp = performance.now();
+    const duration = Math.max(0.5, activeProject.scene.duration);
+
+    const tick = (now: number) => {
+      const deltaSeconds = (now - lastTimestamp) / 1000;
+      lastTimestamp = now;
+
+      let next = playbackClock.getTime() + deltaSeconds;
+      if (next > duration) {
+        projectAudioController.forceSeek(0);
+        resetFoleyPlaybackCursor(-0.02);
+        next = 0;
+      }
+
+      playbackClock.setTime(next);
+      syncMediaAtTime(next);
+      animationFrameId = requestAnimationFrame(tick);
+    };
+
+    animationFrameId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(animationFrameId);
+  }, [isPlaying, isExportModalOpen, activeProject, playbackClock, syncMediaAtTime]);
+
+  // Sincronizar audio y Foley inmediatamente cuando cambia Play/Pause, modal de export o la escena
+  useEffect(() => {
+    syncMediaAtTime(playbackClock.getTime());
+  }, [activeProject.scene, isPlaying, isExportModalOpen, playbackClock, syncMediaAtTime]);
 
   const resolvedNodes = useMemo(
     () =>
@@ -145,77 +171,52 @@ export const App: React.FC = () => {
     [activeProject.scene]
   );
 
-  const rawEvaluatedNodes = useMemo(
-    () => evaluateNodesAtTime(resolvedNodes, activeProject.scene.timeline, currentTime),
-    [resolvedNodes, activeProject.scene.timeline, currentTime]
-  );
-
-  const cameraState = useMemo(
-    () =>
-      evaluateCameraAtTime(activeProject.scene.cameraTrack, resolvedNodes, currentTime, {
-        timeline: activeProject.scene.timeline,
-        evaluatedNodes: rawEvaluatedNodes,
-        aspectRatio: activeProject.scene.aspectRatio,
-        isLightPaper: isSceneLightPaper(activeProject.scene),
-        duration: activeProject.scene.duration,
-        autoFillFrame: activeProject.scene.autoFillFrame,
-        introTour: activeProject.scene.introTour,
-        motionChoreography: activeProject.scene.motionChoreography,
-        fixedSubtitles: activeProject.scene.fixedSubtitles
-      }),
-    [
-      activeProject.scene,
-      resolvedNodes,
-      rawEvaluatedNodes,
-      currentTime
-    ]
-  );
-
-  const evaluatedNodes = useMemo(
-    () =>
-      applyIntroTourNodePreview(
-        rawEvaluatedNodes,
-        cameraState.introTourActive,
-        cameraState.introTourMapReveal,
-        cameraState.introTourLandingX,
-        cameraState.introTourLandingY
-      ),
-    [
-      rawEvaluatedNodes,
-      cameraState.introTourActive,
-      cameraState.introTourMapReveal,
-      cameraState.introTourLandingX,
-      cameraState.introTourLandingY
-    ]
-  );
-
   const updateActiveProject = (updater: (current: VideoProjectBundle) => VideoProjectBundle) => {
-    setProjects((prev) =>
-      prev.map((proj) => {
-        if (proj.manifest.id !== activeProject.manifest.id) return proj;
-        const updated = updater(proj);
-        saveSingleIsolatedProject(updated);
-        return updated;
-      })
+    const current = activeProjectRef.current;
+    if (!current) return;
+    const updated = updater(current);
+    const nextList = projectsRef.current.map((proj) =>
+      proj.manifest.id === current.manifest.id ? updated : proj
     );
+    projectsRef.current = nextList;
+    activeProjectRef.current = updated;
+    setProjects(nextList);
+
+    const saveResult = saveSingleIsolatedProject(updated);
+    if (saveResult.quotaExceeded) {
+      setStorageWarning(
+        saveResult.warning ||
+        'El almacenamiento del navegador (localStorage) está lleno: tus cambios siguen activos en memoria, pero exportá el JSON para respaldarlos.'
+      );
+    } else if (storageWarning) {
+      setStorageWarning(null);
+    }
   };
 
   const handleSelectProject = (projectId: string) => {
     projectAudioController.stopAndClear();
+    resetFoleyPlaybackCursor(-0.02);
     setActiveProjectId(projectId);
-    setCurrentTime(0);
     setSelectedNodeId(null);
+    playbackClock.setTime(0);
+    playbackClock.emit();
   };
 
   const handleCreateProject = (name: string) => {
     projectAudioController.stopAndClear();
+    resetFoleyPlaybackCursor(-0.02);
     const newBundle = createIsolatedProjectBundle(name, 'Proyecto aislado de video');
-    const updatedList = [...projects, newBundle];
+    const updatedList = [...projectsRef.current, newBundle];
+    projectsRef.current = updatedList;
     setProjects(updatedList);
-    saveAllIsolatedProjects(updatedList);
+    const saveResult = saveAllIsolatedProjects(updatedList);
+    if (saveResult.quotaExceeded && saveResult.warning) {
+      setStorageWarning(saveResult.warning);
+    }
     setActiveProjectId(newBundle.manifest.id);
-    setCurrentTime(0);
     setSelectedNodeId(null);
+    playbackClock.setTime(0);
+    playbackClock.emit();
   };
 
   const handleSendQuickPrompt = (promptText: string) => {
@@ -231,7 +232,8 @@ export const App: React.FC = () => {
       ...proj,
       scene: newScene
     }));
-    setCurrentTime(0);
+    resetFoleyPlaybackCursor(-0.02);
+    resetClockTo(0);
     setIsPlaying(true);
   };
 
@@ -256,7 +258,8 @@ export const App: React.FC = () => {
     });
     if (track?.src) {
       void persistAudioFromUrl(projectId, 'voice', track.src, track.name);
-      setCurrentTime(0);
+      resetFoleyPlaybackCursor(-0.02);
+      resetClockTo(0);
       setIsPlaying(true);
     } else {
       void deletePersistedAudio(projectId, 'voice');
@@ -274,7 +277,8 @@ export const App: React.FC = () => {
     }));
     if (musicTrack?.src) {
       void persistAudioFromUrl(projectId, 'music', musicTrack.src, musicTrack.name);
-      setCurrentTime(0);
+      resetFoleyPlaybackCursor(-0.02);
+      resetClockTo(0);
       setIsPlaying(true);
     } else {
       void deletePersistedAudio(projectId, 'music');
@@ -333,6 +337,8 @@ export const App: React.FC = () => {
   };
 
   const handleInsertInternetImage = (imageUrl: string, label: string, query?: string) => {
+    const nowTime = playbackClock.getTime();
+    const { camera } = evaluateSceneFrameAtTime(activeProject.scene, resolvedNodes, nowTime);
     const newId = createId('imagen');
     const newNode: DslCanvasNode = {
       id: newId,
@@ -341,8 +347,8 @@ export const App: React.FC = () => {
       src: imageUrl,
       imageQuery: query,
       color: '#8b261d',
-      x: Math.round(cameraState.x),
-      y: Math.round(cameraState.y - 20),
+      x: Math.round(camera.x),
+      y: Math.round(camera.y - 20),
       z: 0.12,
       width: 560,
       height: 430,
@@ -360,7 +366,7 @@ export const App: React.FC = () => {
           ...proj.scene.timeline,
           {
             id: createId('pop'),
-            at: Number(currentTime.toFixed(2)),
+            at: Number(nowTime.toFixed(2)),
             duration: 0.85,
             targetId: newId,
             action: 'popIn',
@@ -374,6 +380,8 @@ export const App: React.FC = () => {
   };
 
   const handleQuickAddTextNode = () => {
+    const nowTime = playbackClock.getTime();
+    const { camera } = evaluateSceneFrameAtTime(activeProject.scene, resolvedNodes, nowTime);
     const newId = createId('texto');
     const newNode: DslCanvasNode = {
       id: newId,
@@ -386,8 +394,8 @@ export const App: React.FC = () => {
       fontSize: 44,
       color: '#8b261d',
       accentColor: '#1e1610',
-      x: Math.round(cameraState.x),
-      y: Math.round(cameraState.y),
+      x: Math.round(camera.x),
+      y: Math.round(camera.y),
       z: 0.2,
       width: 560,
       height: 110,
@@ -406,6 +414,7 @@ export const App: React.FC = () => {
   };
 
   const handleFocusNodeWithCamera = (nodeId: string) => {
+    const nowTime = playbackClock.getTime();
     updateActiveProject((proj) => ({
       ...proj,
       scene: {
@@ -413,7 +422,7 @@ export const App: React.FC = () => {
         cameraTrack: [
           ...proj.scene.cameraTrack,
           {
-            at: Number(currentTime.toFixed(2)),
+            at: Number(nowTime.toFixed(2)),
             duration: 0.9,
             action: 'focusOn',
             targetId: nodeId,
@@ -448,9 +457,21 @@ export const App: React.FC = () => {
     unlockFoleyAudioContext();
     projectAudioController.forceSeek(0);
     resetFoleyPlaybackCursor(-0.02);
-    setCurrentTime(0);
+    isPlayingRef.current = true;
     setIsPlaying(true);
+    resetClockTo(0);
   };
+
+  const handleSeek = useCallback(
+    (time: number) => {
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      projectAudioController.forceSeek(time);
+      resetFoleyPlaybackCursor(time - 0.02);
+      resetClockTo(time);
+    },
+    [resetClockTo]
+  );
 
   const selectedNode = useMemo(
     () => resolvedNodes.find((n) => n.id === selectedNodeId) || null,
@@ -476,13 +497,35 @@ export const App: React.FC = () => {
         }}
       />
 
+      {storageWarning && (
+        <div
+          className="json-error-banner"
+          style={{
+            margin: '6px 14px 0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12
+          }}
+        >
+          <span>{storageWarning}</span>
+          <button
+            type="button"
+            className="btn-secondary"
+            style={{ padding: '3px 9px', fontSize: 11.5 }}
+            onClick={() => setStorageWarning(null)}
+          >
+            Entendido
+          </button>
+        </div>
+      )}
+
       <main className="stage-fullscreen">
         <InfiniteCanvasViewport
           projectTitle={activeProject.manifest.name}
-          currentTime={currentTime}
+          playbackClock={playbackClock}
           scene={activeProject.scene}
-          evaluatedNodes={evaluatedNodes}
-          camera={cameraState}
+          resolvedNodes={resolvedNodes}
           selectedNodeId={selectedNodeId}
           onSelectNode={setSelectedNodeId}
           onUpdateCameraDirectives={handleUpdateCameraDirectives}
@@ -500,14 +543,10 @@ export const App: React.FC = () => {
 
       <TimelinePanel
         scene={activeProject.scene}
-        currentTime={currentTime}
+        playbackClock={playbackClock}
         isPlaying={isPlaying}
         onTogglePlay={() => setIsPlaying((p) => !p)}
-        onSeek={(time) => {
-          setIsPlaying(false);
-          setCurrentTime(time);
-          projectAudioController.forceSeek(time);
-        }}
+        onSeek={handleSeek}
         onSendQuickPrompt={handleSendQuickPrompt}
       />
 

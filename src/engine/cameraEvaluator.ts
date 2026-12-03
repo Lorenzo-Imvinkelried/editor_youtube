@@ -23,7 +23,7 @@ import {
   guardFrameBounds
 } from './cameraAutoFramer';
 import { evaluateEasing } from './easings';
-import { evaluateIntroTourCamera } from './introTourEvaluator';
+import { evaluateIntroTourCamera, getIntroTourWindow } from './introTourEvaluator';
 import { EvaluatedCanvasNode } from './nodeEvaluator';
 
 export interface CameraState {
@@ -58,6 +58,37 @@ export interface CameraEvaluationOptions {
   introTour?: DslIntroTourConfig;
   motionChoreography?: DslMotionChoreography;
   fixedSubtitles?: DslFixedSubtitlesConfig;
+}
+
+interface CachedNodeLookup {
+  length: number;
+  firstRef: DslCanvasNode | undefined;
+  lastRef: DslCanvasNode | undefined;
+  map: Map<string, DslCanvasNode>;
+}
+
+const nodeLookupCache = new WeakMap<DslCanvasNode[], CachedNodeLookup>();
+
+function getNodeLookupMap(nodes: DslCanvasNode[]): Map<string, DslCanvasNode> {
+  const len = nodes.length;
+  const firstRef = len > 0 ? nodes[0] : undefined;
+  const lastRef = len > 0 ? nodes[len - 1] : undefined;
+  const cached = nodeLookupCache.get(nodes);
+  if (
+    cached &&
+    cached.length === len &&
+    cached.firstRef === firstRef &&
+    cached.lastRef === lastRef
+  ) {
+    return cached.map;
+  }
+
+  const map = new Map<string, DslCanvasNode>();
+  for (let i = 0; i < len; i++) {
+    map.set(nodes[i].id, nodes[i]);
+  }
+  nodeLookupCache.set(nodes, { length: len, firstRef, lastRef, map });
+  return map;
 }
 
 let lastTrackRef: DslCameraKeyframe[] | null = null;
@@ -186,20 +217,30 @@ export function evaluateCameraAtTime(
 
   state.framedTrack = framedTrack;
 
-  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-  const firstKf = framedTrack[0];
+  const nodeMap = getNodeLookupMap(nodes);
+  const tourWin = getIntroTourWindow(options?.introTour, framedTrack);
+  const handedOffFromAerial = Boolean(
+    tourWin &&
+      tourWin.syncToLandingShot &&
+      tourWin.landingShotIndex > 0 &&
+      timeSeconds >= tourWin.endAt
+  );
+  const startIdx = handedOffFromAerial && tourWin ? tourWin.landingShotIndex : 0;
+  const firstKf = framedTrack[startIdx];
   if (firstKf) {
     const firstPos = resolveKeyframeTargetPosition(firstKf, nodeMap, 0, 0);
     state.x = firstPos.x;
     state.y = firstPos.y;
-    state.zoom = (firstKf.zoom ?? 1) * 0.985;
+    state.zoom = handedOffFromAerial ? (firstKf.zoom ?? 1) : (firstKf.zoom ?? 1) * 0.985;
     state.rotation = firstKf.rotation ?? 0;
     state.activeTargetId = firstKf.targetId ?? firstPos.activeTargetId;
+    state.activeShotIndex = startIdx;
+    state.travelProgress = 1;
   }
 
   let isCameraTransitioning = false;
 
-  for (let i = 0; i < framedTrack.length; i++) {
+  for (let i = startIdx; i < framedTrack.length; i++) {
     const keyframe = framedTrack[i];
     if (timeSeconds < keyframe.at) break;
 
@@ -223,8 +264,8 @@ export function evaluateCameraAtTime(
     const rawProgress = clamp((timeSeconds - keyframe.at) / kfDuration, 0, 1);
     const eased = evaluateEasing(effectiveEasing, rawProgress);
 
-    const isStackShot = keyframe.transitionStyle === 'stack' || dist < 18;
-    const inTransit = i > 0 && rawProgress > 0 && rawProgress < 1 && !isStackShot;
+    const isStackShot = i === startIdx || keyframe.transitionStyle === 'stack' || dist < 18;
+    const inTransit = i > startIdx && rawProgress > 0 && rawProgress < 1 && !isStackShot;
     if (inTransit) {
       isCameraTransitioning = true;
     }
@@ -234,7 +275,7 @@ export function evaluateCameraAtTime(
     state.rotation = lerp(prevRot, targetRotation, eased);
     state.activeTargetId = keyframe.targetId ?? resolved.activeTargetId;
     state.activeShotIndex = i;
-    state.travelProgress = i === 0 || isStackShot ? 1 : eased;
+    state.travelProgress = i === startIdx || isStackShot ? 1 : eased;
 
     // Zoom de contexto (Macro vs Micro): al viajar entre escenas separadas, hace un zoom-out
     // parabólico sutil que muestra ambos nodos en contexto y vuelve exactamente a targetZoom al aterrizar.

@@ -8,6 +8,7 @@ import { DslCanvasNode, DslPhotoStackItem, DslScene } from '../dsl/dslTypes';
 import { clamp, degToRad, lerp } from '../shared/math';
 import { evaluateEasing } from './easings';
 import { getOrLoadCanvasImage, ImageSourceRef } from './imageCache';
+import { getIntroTourWindow } from './introTourEvaluator';
 
 export interface ScheduledPhotoStackDrop {
   item: DslPhotoStackItem;
@@ -49,6 +50,50 @@ export function collectAllSceneImageSources(scene: DslScene): ImageSourceRef[] {
   return sources;
 }
 
+interface CachedPhotoStackSceneIndex {
+  timelineLength: number;
+  cameraLength: number;
+  duration: number;
+  sortedCam: DslScene['cameraTrack'];
+  firstEnterByNodeId: Map<string, number>;
+  timingsByNode: WeakMap<DslCanvasNode, ScheduledPhotoStackDrop[]>;
+}
+
+const photoStackSceneCache = new WeakMap<DslScene, CachedPhotoStackSceneIndex>();
+
+function getPhotoStackSceneIndex(scene: DslScene): CachedPhotoStackSceneIndex {
+  const cached = photoStackSceneCache.get(scene);
+  if (
+    cached &&
+    cached.timelineLength === scene.timeline.length &&
+    cached.cameraLength === scene.cameraTrack.length &&
+    cached.duration === scene.duration
+  ) {
+    return cached;
+  }
+
+  const firstEnterByNodeId = new Map<string, number>();
+  for (let i = 0; i < scene.timeline.length; i++) {
+    const act = scene.timeline[i];
+    const prev = firstEnterByNodeId.get(act.targetId);
+    if (prev === undefined || act.at < prev) {
+      firstEnterByNodeId.set(act.targetId, act.at);
+    }
+  }
+
+  const sortedCam = [...scene.cameraTrack].sort((a, b) => a.at - b.at);
+  const index: CachedPhotoStackSceneIndex = {
+    timelineLength: scene.timeline.length,
+    cameraLength: scene.cameraTrack.length,
+    duration: scene.duration,
+    sortedCam,
+    firstEnterByNodeId,
+    timingsByNode: new WeakMap()
+  };
+  photoStackSceneCache.set(scene, index);
+  return index;
+}
+
 /**
  * Calcula los tiempos deterministas de caída de cada foto en `node.photoStack`,
  * adaptándose automáticamente si el usuario ejecutó `AUTOSYNC` de voz.
@@ -60,16 +105,14 @@ export function computePhotoStackDropTimings(
   const stack = node.photoStack;
   if (!stack || stack.length === 0) return [];
 
-  // Hallar el inicio real de la toma a la que pertenece este nodo
-  let firstEnterAt: number | null = null;
-  for (const act of scene.timeline) {
-    if (act.targetId !== node.id) continue;
-    if (firstEnterAt === null || act.at < firstEnterAt) {
-      firstEnterAt = act.at;
-    }
+  const sceneIndex = getPhotoStackSceneIndex(scene);
+  const cachedDrops = sceneIndex.timingsByNode.get(node);
+  if (cachedDrops) {
+    return cachedDrops;
   }
 
-  const sortedCam = [...scene.cameraTrack].sort((a, b) => a.at - b.at);
+  const firstEnterAt = sceneIndex.firstEnterByNodeId.get(node.id) ?? null;
+  const sortedCam = sceneIndex.sortedCam;
   let shotStart = firstEnterAt ?? 0;
   let shotEnd = scene.duration;
 
@@ -87,9 +130,15 @@ export function computePhotoStackDropTimings(
     shotEnd = matchedIdx + 1 < sortedCam.length ? sortedCam[matchedIdx + 1].at : scene.duration;
   }
 
+  const tourWin = getIntroTourWindow(scene.introTour, sortedCam);
+  if (tourWin && shotStart < tourWin.endAt) {
+    // Nunca programar caídas de `photoStack` antes de que la cámara termine el vuelo aéreo de intro
+    shotStart = tourWin.endAt;
+  }
+
   const shotSpan = Math.max(3.0, shotEnd - shotStart);
 
-  return stack.map((item, idx) => {
+  const drops = stack.map((item, idx) => {
     const autoDelay = ((idx + 1) / (stack.length + 1)) * Math.max(2.6, shotSpan - 0.7);
     const delay =
       typeof item.delay === 'number' && Number.isFinite(item.delay)
@@ -110,6 +159,9 @@ export function computePhotoStackDropTimings(
       offsetY: typeof item.offsetY === 'number' ? item.offsetY : defOy
     };
   });
+
+  sceneIndex.timingsByNode.set(node, drops);
+  return drops;
 }
 
 /**

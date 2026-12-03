@@ -1,16 +1,18 @@
 /**
  * Responsabilidad Única: Barra inferior minimalista con controles de reproducción (Play/Pause, Scrubber),
  * saltos rápidos por capítulo para documentales largos (10 min) y barra rápida de prompt.
+ * Actualiza el scrubber y el contador mediante suscripción directa a `PlaybackClock` sin re-renders a 60 FPS.
  */
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Pause, RotateCcw, Send, Wand2 } from 'lucide-react';
 import { DslChapterMarker, DslScene } from '../../dsl/dslTypes';
+import { PlaybackClock } from '../../engine/playbackClock';
 import { formatTimeMmSs } from '../../shared/math';
 
 interface TimelinePanelProps {
   scene: DslScene;
-  currentTime: number;
+  playbackClock: PlaybackClock;
   isPlaying: boolean;
   onTogglePlay: () => void;
   onSeek: (timeSeconds: number) => void;
@@ -49,9 +51,23 @@ function resolveSceneChapters(scene: DslScene, duration: number): DslChapterMark
   return generated;
 }
 
+function findActiveChapterIndex(
+  chapters: DslChapterMarker[],
+  timeSeconds: number,
+  duration: number
+): number {
+  for (let idx = 0; idx < chapters.length; idx++) {
+    const nextTime = idx + 1 < chapters.length ? chapters[idx + 1].time : duration + 1;
+    if (timeSeconds >= chapters[idx].time && timeSeconds < nextTime) {
+      return idx;
+    }
+  }
+  return -1;
+}
+
 export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   scene,
-  currentTime,
+  playbackClock,
   isPlaying,
   onTogglePlay,
   onSeek,
@@ -60,6 +76,49 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [quickPrompt, setQuickPrompt] = useState('');
   const duration = Math.max(1, scene.duration);
   const chapters = useMemo(() => resolveSceneChapters(scene, duration), [scene, duration]);
+
+  const timeDisplayRef = useRef<HTMLElement | null>(null);
+  const scrubberRef = useRef<HTMLInputElement | null>(null);
+  const lastFormattedTimeRef = useRef<string>(formatTimeMmSs(playbackClock.getTime()));
+
+  const [activeChapterIdx, setActiveChapterIdx] = useState<number>(() =>
+    findActiveChapterIndex(chapters, playbackClock.getTime(), duration)
+  );
+
+  // Sincronizar DOM del reloj y barra a 60 FPS sin re-renderizar React (solo re-renderiza al cruzar capítulo)
+  useEffect(() => {
+    const applyTimeToBar = (timeSeconds: number) => {
+      const clamped = Math.max(0, Math.min(duration, timeSeconds));
+      if (scrubberRef.current) {
+        scrubberRef.current.value = String(clamped);
+      }
+
+      const formatted = formatTimeMmSs(clamped);
+      if (formatted !== lastFormattedTimeRef.current) {
+        lastFormattedTimeRef.current = formatted;
+        if (timeDisplayRef.current) {
+          timeDisplayRef.current.textContent = formatted;
+        }
+      }
+
+      if (chapters.length > 0) {
+        const nextIdx = findActiveChapterIndex(chapters, clamped, duration);
+        setActiveChapterIdx((prev) => (prev === nextIdx ? prev : nextIdx));
+      } else {
+        setActiveChapterIdx((prev) => (prev === -1 ? prev : -1));
+      }
+    };
+
+    // Asegurar sincronización inmediata al cambiar proyecto o duración
+    const initialTime = playbackClock.getTime();
+    lastFormattedTimeRef.current = formatTimeMmSs(initialTime);
+    if (timeDisplayRef.current) {
+      timeDisplayRef.current.textContent = lastFormattedTimeRef.current;
+    }
+    applyTimeToBar(initialTime);
+
+    return playbackClock.subscribe(applyTimeToBar);
+  }, [playbackClock, chapters, duration]);
 
   const handlePromptSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,38 +138,36 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           <RotateCcw size={14} />
         </button>
         <span className="time-readout">
-          <strong>{formatTimeMmSs(currentTime)}</strong> / {formatTimeMmSs(duration)}
+          <strong ref={timeDisplayRef}>{formatTimeMmSs(playbackClock.getTime())}</strong> /{' '}
+          {formatTimeMmSs(duration)}
         </span>
       </div>
 
       <div className="scrubber-with-chapters">
         {chapters.length > 0 && (
           <div className="chapters-jump-bar">
-            {chapters.map((ch, idx) => {
-              const nextTime = idx + 1 < chapters.length ? chapters[idx + 1].time : duration + 1;
-              const isActive = currentTime >= ch.time && currentTime < nextTime;
-              return (
-                <button
-                  key={`${ch.label}-${ch.time}`}
-                  type="button"
-                  className={`chapter-chip ${isActive ? 'active' : ''}`}
-                  onClick={() => onSeek(ch.time)}
-                  title={`Saltar al minuto ${formatTimeMmSs(ch.time)}`}
-                >
-                  {ch.label}
-                </button>
-              );
-            })}
+            {chapters.map((ch, idx) => (
+              <button
+                key={`${ch.label}-${ch.time}`}
+                type="button"
+                className={`chapter-chip ${idx === activeChapterIdx ? 'active' : ''}`}
+                onClick={() => onSeek(ch.time)}
+                title={`Saltar al minuto ${formatTimeMmSs(ch.time)}`}
+              >
+                {ch.label}
+              </button>
+            ))}
           </div>
         )}
 
         <input
+          ref={scrubberRef}
           type="range"
           className="timeline-scrubber"
           min={0}
           max={duration}
           step={0.05}
-          value={currentTime}
+          defaultValue={playbackClock.getTime()}
           onChange={(e) => onSeek(parseFloat(e.target.value))}
         />
       </div>

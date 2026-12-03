@@ -1,21 +1,28 @@
 /**
  * Responsabilidad Única: Renderizar y exportar el proyecto a `.mp4` a 60.00 FPS matemáticos
- * constantes (sin caídas de cuadros cuando se mueve la cámara) usando WebCodecs (`VideoEncoder`)
- * + `mp4-muxer` cuadro por cuadro (offline rendering), con fallback automático.
+ * constantes usando WebCodecs (`VideoEncoder`/`AudioEncoder`) + `mp4-muxer`, con propagación
+ * estricta de errores de hardware y soporte nativo de streaming directo a disco vía
+ * File System Access API (`FileSystemWritableFileStreamTarget`) para videos largos.
  */
 
-import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
-import { DslAudioTrack, DslMusicTrack, DslScene } from '../dsl/dslTypes';
+import {
+  ArrayBufferTarget,
+  FileSystemWritableFileStreamTarget,
+  Muxer
+} from 'mp4-muxer';
+import { DslScene } from '../dsl/dslTypes';
 import { resolveSceneLayout } from '../dsl/layoutResolver';
-import { isSceneLightPaper } from './backgroundRenderer';
-import { evaluateCameraAtTime } from './cameraEvaluator';
 import { renderInfiniteCanvasFrame } from './canvasRenderer';
-import { mixFoleyEventsIntoMasterPcm } from './foleySfxEngine';
+import { evaluateSceneFrameAtTime } from './frameEvaluator';
 import { preloadAllSceneImages } from './imageCache';
-import { applyIntroTourNodePreview } from './introTourEvaluator';
-import { evaluateNodesAtTime } from './nodeEvaluator';
+import {
+  computeSmoothVoiceDuckingEnvelope,
+  renderProjectMasterAudioMix
+} from './mp4AudioMasterMix';
 import { collectAllSceneImageSources } from './photoStackRenderer';
 import { resolveSceneOverlaps } from './sceneOverlapSolver';
+
+export { computeSmoothVoiceDuckingEnvelope };
 
 export interface Mp4ExportProgress {
   percent: number;
@@ -24,53 +31,139 @@ export interface Mp4ExportProgress {
   statusText: string;
 }
 
+export interface Mp4ExportOptions {
+  /** Stream abierto con `openDiskMp4WritableStream()` para escribir directo a disco sin usar RAM para el MP4 */
+  writableStream?: FileSystemWritableFileStream;
+  /** Nombre final elegido por el usuario (solo para reportes de progreso/UI) */
+  fileName?: string;
+}
+
+export interface Mp4ExportResult {
+  mode: 'disk-stream' | 'blob-download';
+  fileName: string;
+}
+
+export interface DiskMp4StreamHandle {
+  writableStream: FileSystemWritableFileStream;
+  fileName: string;
+}
+
+interface SaveFilePickerWindow {
+  showSaveFilePicker?: (options?: {
+    suggestedName?: string;
+    types?: Array<{
+      description?: string;
+      accept: Record<string, string[]>;
+    }>;
+  }) => Promise<FileSystemFileHandle>;
+}
+
+const EXPORT_AUDIO_BITRATE = 192_000;
+const DISK_STREAM_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB por volcado a disco
+
+export function buildDefaultMp4FileName(projectId: string, scene: DslScene): string {
+  const isShorts = scene.aspectRatio === '9:16';
+  const targetWidth = isShorts ? 1080 : 1920;
+  const targetHeight = isShorts ? 1920 : 1080;
+  return `${projectId}-${targetWidth}x${targetHeight}-60fps.mp4`;
+}
+
+export function supportsDirectDiskMp4Export(): boolean {
+  if (typeof window === 'undefined') return false;
+  const pickerWin = window as unknown as SaveFilePickerWindow;
+  return (
+    typeof pickerWin.showSaveFilePicker === 'function' &&
+    typeof FileSystemWritableFileStream !== 'undefined'
+  );
+}
+
+/**
+ * Abre el selector nativo del sistema para streamear el MP4 directo al disco.
+ * Debe invocarse desde un clic directo del usuario. Devuelve `null` si el usuario canceló el diálogo.
+ */
+export async function openDiskMp4WritableStream(
+  suggestedFileName: string
+): Promise<DiskMp4StreamHandle | null> {
+  const pickerWin = window as unknown as SaveFilePickerWindow;
+  if (typeof pickerWin.showSaveFilePicker !== 'function') {
+    return null;
+  }
+
+  try {
+    const fileHandle = await pickerWin.showSaveFilePicker({
+      suggestedName: suggestedFileName,
+      types: [
+        {
+          description: 'Video MP4 (H.264 + AAC)',
+          accept: { 'video/mp4': ['.mp4'] }
+        }
+      ]
+    });
+    const writableStream = await fileHandle.createWritable();
+    return {
+      writableStream,
+      fileName: fileHandle.name || suggestedFileName
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return null;
+    }
+    throw err;
+  }
+}
+
 export async function renderAndExportProjectToMp4(
   projectId: string,
   scene: DslScene,
   onProgress: (progress: Mp4ExportProgress) => void,
-  abortSignal?: AbortSignal
-): Promise<void> {
+  abortSignal?: AbortSignal,
+  options?: Mp4ExportOptions
+): Promise<Mp4ExportResult> {
   const isShorts = scene.aspectRatio === '9:16';
   const targetWidth = isShorts ? 1080 : 1920;
   const targetHeight = isShorts ? 1920 : 1080;
   const fps = 60;
   const duration = Math.max(1, scene.duration);
   const totalFrames = Math.ceil(duration * fps);
+  const fileName = options?.fileName || buildDefaultMp4FileName(projectId, scene);
+
+  if (typeof VideoEncoder === 'undefined') {
+    await safeAbortWritableStream(options?.writableStream);
+    throw new Error(
+      'Tu navegador no soporta WebCodecs VideoEncoder para exportación MP4 determinista.'
+    );
+  }
 
   const offscreenCanvas = document.createElement('canvas');
   offscreenCanvas.width = targetWidth;
   offscreenCanvas.height = targetHeight;
   const ctx = offscreenCanvas.getContext('2d', { alpha: false });
   if (!ctx) {
+    await safeAbortWritableStream(options?.writableStream);
     throw new Error('No se pudo inicializar el contexto gráfico 2D para exportar.');
   }
 
   const resolvedNodes = resolveSceneOverlaps(scene, resolveSceneLayout(scene.nodes));
 
-  // Verificar soporte nativo de WebCodecs (Chrome / Edge / Brave) para renderizado offline 60 FPS exactos
-  if (typeof VideoEncoder !== 'undefined') {
-    await exportDeterministicWebCodecsMp4({
-      projectId,
-      scene,
-      resolvedNodes,
-      ctx,
-      offscreenCanvas,
-      targetWidth,
-      targetHeight,
-      fps,
-      duration,
-      totalFrames,
-      onProgress,
-      abortSignal
-    });
-    return;
-  }
-
-  throw new Error('Tu navegador no soporta WebCodecs VideoEncoder para exportación MP4 determinista.');
+  return exportDeterministicWebCodecsMp4({
+    fileName,
+    scene,
+    resolvedNodes,
+    ctx,
+    offscreenCanvas,
+    targetWidth,
+    targetHeight,
+    fps,
+    duration,
+    totalFrames,
+    onProgress,
+    abortSignal,
+    writableStream: options?.writableStream
+  });
 }
 
 interface DeterministicExportParams {
-  projectId: string;
+  fileName: string;
   scene: DslScene;
   resolvedNodes: ReturnType<typeof resolveSceneLayout>;
   ctx: CanvasRenderingContext2D;
@@ -82,11 +175,69 @@ interface DeterministicExportParams {
   totalFrames: number;
   onProgress: (progress: Mp4ExportProgress) => void;
   abortSignal?: AbortSignal;
+  writableStream?: FileSystemWritableFileStream;
 }
 
-async function exportDeterministicWebCodecsMp4(params: DeterministicExportParams): Promise<void> {
+interface EncoderErrorChannel {
+  reportError: (label: string, err: unknown) => void;
+  getError: () => Error | null;
+  promise: Promise<never>;
+}
+
+function createEncoderErrorChannel(): EncoderErrorChannel {
+  let captured: Error | null = null;
+  let rejectFn: ((reason: Error) => void) | null = null;
+
+  const promise = new Promise<never>((_, reject) => {
+    rejectFn = reject;
+  });
+  // Evitar rechazo no manejado si el error se captura primero vía `getError()`
+  promise.catch(() => {});
+
+  return {
+    reportError: (label: string, err: unknown) => {
+      if (captured) return;
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      captured = new Error(`${label}: ${baseMsg}`);
+      console.error(`[mp4Exporter] ${label}:`, err);
+      rejectFn?.(captured);
+    },
+    getError: () => captured,
+    promise
+  };
+}
+
+function throwIfAborted(abortSignal?: AbortSignal): void {
+  if (abortSignal?.aborted) {
+    throw new Error('Exportación cancelada por el usuario.');
+  }
+}
+
+function safeCloseEncoder(encoder: { state: string; close: () => void } | null): void {
+  if (!encoder || encoder.state === 'closed') return;
+  try {
+    encoder.close();
+  } catch {
+    // El codificador ya pudo haberse cerrado tras un error de hardware
+  }
+}
+
+async function safeAbortWritableStream(
+  writableStream?: FileSystemWritableFileStream
+): Promise<void> {
+  if (!writableStream) return;
+  try {
+    await writableStream.abort();
+  } catch {
+    // El stream ya estaba cerrado o abortado
+  }
+}
+
+async function exportDeterministicWebCodecsMp4(
+  params: DeterministicExportParams
+): Promise<Mp4ExportResult> {
   const {
-    projectId,
+    fileName,
     scene,
     resolvedNodes,
     ctx,
@@ -97,437 +248,331 @@ async function exportDeterministicWebCodecsMp4(params: DeterministicExportParams
     duration,
     totalFrames,
     onProgress,
-    abortSignal
+    abortSignal,
+    writableStream
   } = params;
 
-  // 0. Precargar el 100% de las fotografías reales (incluidas pilas photoStack) antes del cuadro 0
-  const allImageSources = collectAllSceneImageSources(scene);
-  if (allImageSources.length > 0) {
-    onProgress({
-      percent: 0,
-      currentTime: 0,
-      duration,
-      statusText: `Precargando ${allImageSources.length} fotografías reales antes de codificar...`
-    });
-    await preloadAllSceneImages(allImageSources, (done, total) => {
+  const isDiskStream = Boolean(writableStream);
+  let videoEncoder: VideoEncoder | null = null;
+  let streamClosedNormally = false;
+
+  try {
+    throwIfAborted(abortSignal);
+
+    // 0. Precargar el 100% de las fotografías reales (incluidas pilas photoStack) antes del cuadro 0
+    const allImageSources = collectAllSceneImageSources(scene);
+    if (allImageSources.length > 0) {
       onProgress({
         percent: 0,
         currentTime: 0,
         duration,
-        statusText: `Precargando fotografías reales (${done}/${total})...`
+        statusText: `Precargando ${allImageSources.length} fotografías reales antes de codificar...`
       });
-    });
-  }
-
-  // 1. Si hay pista de voz, música o sonidos Foley locales, decodificar y mezclar a 48 kHz
-  let decodedAudioBuffer: AudioBuffer | null = null;
-  if (scene.audioTrack?.src || scene.musicTrack?.src || scene.foleySfx?.enabled) {
-    onProgress({
-      percent: 0,
-      currentTime: 0,
-      duration,
-      statusText: 'Mezclando pistas de voz, música y sonidos Foley del proyecto...'
-    });
-    decodedAudioBuffer = await renderProjectMasterAudioMix(
-      scene,
-      scene.audioTrack,
-      scene.musicTrack,
-      duration
-    );
-  }
-
-  const canEncodeAudio = Boolean(decodedAudioBuffer && typeof AudioEncoder !== 'undefined');
-
-  const muxerTarget = new ArrayBufferTarget();
-  const muxer = new Muxer({
-    target: muxerTarget,
-    video: {
-      codec: 'avc',
-      width: targetWidth,
-      height: targetHeight
-    },
-    audio: canEncodeAudio
-      ? {
-          codec: 'aac',
-          numberOfChannels: 2,
-          sampleRate: decodedAudioBuffer!.sampleRate
-        }
-      : undefined,
-    fastStart: 'in-memory'
-  });
-
-  // 2. Configurar codificador H.264 High Profile (Level 4.2 soporta 1920x1080 @ 60fps)
-  const videoEncoder = new VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-    error: (err) => console.error('Error en VideoEncoder:', err)
-  });
-
-  videoEncoder.configure({
-    codec: 'avc1.64002a',
-    width: targetWidth,
-    height: targetHeight,
-    bitrate: 10_000_000,
-    framerate: fps
-  });
-
-  // 3. Codificar audio AAC si está disponible
-  if (canEncodeAudio && decodedAudioBuffer) {
-    await encodeAudioBufferToMuxer(decodedAudioBuffer, muxer);
-  }
-
-  // 4. Bucle determinista frame por frame (garantiza 60.00 FPS exactos sin importar cuánto tarde cada frame)
-  const frameDurationMicros = Math.round(1_000_000 / fps);
-
-  for (let frameIndex = 0; frameIndex < totalFrames; frameIndex++) {
-    if (abortSignal?.aborted) {
-      videoEncoder.close();
-      throw new Error('Exportación cancelada por el usuario.');
+      await preloadAllSceneImages(allImageSources, (done, total) => {
+        if (abortSignal?.aborted) return;
+        onProgress({
+          percent: 0,
+          currentTime: 0,
+          duration,
+          statusText: `Precargando fotografías reales (${done}/${total})...`
+        });
+      });
     }
 
-    const timeSeconds = frameIndex / fps;
-    const rawEvaluatedNodes = evaluateNodesAtTime(resolvedNodes, scene.timeline, timeSeconds);
-    const camera = evaluateCameraAtTime(scene.cameraTrack, resolvedNodes, timeSeconds, {
-      timeline: scene.timeline,
-      evaluatedNodes: rawEvaluatedNodes,
-      aspectRatio: scene.aspectRatio,
-      isLightPaper: isSceneLightPaper(scene),
-      duration,
-      autoFillFrame: scene.autoFillFrame,
-      introTour: scene.introTour,
-      motionChoreography: scene.motionChoreography,
-      fixedSubtitles: scene.fixedSubtitles
-    });
-    const evaluatedNodes = applyIntroTourNodePreview(
-      rawEvaluatedNodes,
-      camera.introTourActive,
-      camera.introTourMapReveal,
-      camera.introTourLandingX,
-      camera.introTourLandingY
-    );
+    throwIfAborted(abortSignal);
 
-    renderInfiniteCanvasFrame(
-      ctx,
-      targetWidth,
-      targetHeight,
-      scene,
-      evaluatedNodes,
-      camera,
-      null,
-      { panX: 0, panY: 0, zoomMultiplier: 1 },
-      {
-        aspectRatio: scene.aspectRatio === '9:16' ? '9:16' : '16:9',
-        dimOutsideFrame: false,
-        showPlayerChrome: false,
-        isExportRender: true,
-        currentTime: timeSeconds,
-        duration,
-        projectTitle: ''
-      }
-    );
-
-    const timestampMicros = Math.round(timeSeconds * 1_000_000);
-    const videoFrame = new VideoFrame(offscreenCanvas, {
-      timestamp: timestampMicros,
-      duration: frameDurationMicros
-    });
-
-    const isKeyFrame = frameIndex % 60 === 0;
-    videoEncoder.encode(videoFrame, { keyFrame: isKeyFrame });
-    videoFrame.close();
-
-    // Evitar saturar la cola interna del codificador de hardware y actualizar la barra de progreso en la UI
-    if (videoEncoder.encodeQueueSize > 10) {
-      await waitForQueueDrain(videoEncoder);
-    }
-
-    if (frameIndex % 6 === 0 || frameIndex === totalFrames - 1) {
-      const percent = Math.round(((frameIndex + 1) / totalFrames) * 100);
+    // 1. Si hay pista de voz, música o sonidos Foley locales, decodificar y mezclar a 48 kHz
+    let decodedAudioBuffer: AudioBuffer | null = null;
+    if (scene.audioTrack?.src || scene.musicTrack?.src || scene.foleySfx?.enabled) {
       onProgress({
-        percent,
-        currentTime: timeSeconds,
+        percent: 0,
+        currentTime: 0,
         duration,
-        statusText: `Codificando MP4 a 60 FPS constantes: Cuadro ${frameIndex + 1}/${totalFrames} (${percent}%)`
+        statusText: 'Mezclando pistas de voz, música y sonidos Foley del proyecto...'
       });
-      await new Promise((r) => setTimeout(r, 0));
+      decodedAudioBuffer = await renderProjectMasterAudioMix(
+        scene,
+        scene.audioTrack,
+        scene.musicTrack,
+        duration
+      );
     }
-  }
 
-  await videoEncoder.flush();
-  videoEncoder.close();
-  muxer.finalize();
+    throwIfAborted(abortSignal);
 
-  const mp4Blob = new Blob([muxerTarget.buffer], { type: 'video/mp4' });
-  const downloadUrl = URL.createObjectURL(mp4Blob);
-  const a = document.createElement('a');
-  a.href = downloadUrl;
-  a.download = `${projectId}-${targetWidth}x${targetHeight}-60fps.mp4`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(downloadUrl), 5000);
-}
+    const canEncodeAudio = Boolean(decodedAudioBuffer && typeof AudioEncoder !== 'undefined');
+    const muxerTarget: ArrayBufferTarget | FileSystemWritableFileStreamTarget = writableStream
+      ? new FileSystemWritableFileStreamTarget(writableStream, {
+          chunkSize: DISK_STREAM_CHUNK_BYTES
+        })
+      : new ArrayBufferTarget();
 
-function waitForQueueDrain(encoder: VideoEncoder): Promise<void> {
-  return new Promise((resolve) => {
-    const check = () => {
-      if (encoder.encodeQueueSize <= 4) {
-        resolve();
-      } else {
-        setTimeout(check, 4);
-      }
-    };
-    check();
-  });
-}
+    const muxer = new Muxer({
+      target: muxerTarget,
+      video: {
+        codec: 'avc',
+        width: targetWidth,
+        height: targetHeight
+      },
+      audio: canEncodeAudio
+        ? {
+            codec: 'aac',
+            numberOfChannels: 2,
+            sampleRate: decodedAudioBuffer!.sampleRate
+          }
+        : undefined,
+      // En streaming directo a disco desactivamos in-memory para mantener uso constante de RAM
+      fastStart: isDiskStream ? false : 'in-memory'
+    });
 
-const EXPORT_AUDIO_SAMPLE_RATE = 48000;
-const EXPORT_AUDIO_BITRATE = 192_000;
+    const videoErrorChannel = createEncoderErrorChannel();
 
-async function renderProjectMasterAudioMix(
-  scene: DslScene,
-  voiceTrack: DslAudioTrack | undefined,
-  musicTrack: DslMusicTrack | undefined,
-  durationSeconds: number
-): Promise<AudioBuffer | null> {
-  try {
-    const sampleRate = EXPORT_AUDIO_SAMPLE_RATE;
-    const totalFrames = Math.ceil(durationSeconds * sampleRate);
-    // Decodificar y remuestrear con el filtro sinc nativo del navegador a 48 kHz exactos (estándar YouTube)
-    const decodeCtx = new OfflineAudioContext(2, 128, sampleRate);
-
-    const [voiceBuf, musicBuf] = await Promise.all([
-      voiceTrack?.src ? fetchAndDecodeAudio(decodeCtx, voiceTrack.src) : Promise.resolve(null),
-      musicTrack?.src ? fetchAndDecodeAudio(decodeCtx, musicTrack.src) : Promise.resolve(null)
-    ]);
-
-    const mixedLeft = new Float32Array(totalFrames);
-    const mixedRight = new Float32Array(totalFrames);
-
-    // 0. Mezclar muestras locales de lápiz y papel (public/sfx/) con pitch ±5%
-    const hasFoley = await mixFoleyEventsIntoMasterPcm(
-      scene,
-      decodeCtx,
-      mixedLeft,
-      mixedRight,
-      sampleRate,
-      totalFrames
-    );
-
-    if (!voiceBuf && !musicBuf && !hasFoley) return null;
-
-    // 1. Mezclar pista de música instrumental con envolvente de auto-ducking continua (0 clics)
-    if (musicBuf && musicTrack) {
-      const baseVol = Math.max(0, Math.min(1, musicTrack.volume ?? 0.25));
-      const mLeft = musicBuf.getChannelData(0);
-      const mRight = musicBuf.numberOfChannels > 1 ? musicBuf.getChannelData(1) : mLeft;
-      const musicLen = Math.min(totalFrames, musicBuf.length);
-
-      if (voiceBuf && musicTrack.duckUnderVoice !== false) {
-        const duckEnvelope = computeSmoothVoiceDuckingEnvelope(
-          voiceBuf,
-          totalFrames,
-          sampleRate,
-          baseVol,
-          baseVol * 0.42
-        );
-        for (let i = 0; i < musicLen; i++) {
-          const g = duckEnvelope[i];
-          mixedLeft[i] += mLeft[i] * g;
-          mixedRight[i] += mRight[i] * g;
+    // 2. Configurar codificador H.264 High Profile (Level 4.2 soporta 1920x1080 @ 60fps)
+    videoEncoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        try {
+          muxer.addVideoChunk(chunk, meta);
+        } catch (err) {
+          videoErrorChannel.reportError('Error al multiplexar chunk de video', err);
         }
-      } else {
-        for (let i = 0; i < musicLen; i++) {
-          mixedLeft[i] += mLeft[i] * baseVol;
-          mixedRight[i] += mRight[i] * baseVol;
+      },
+      error: (err) => videoErrorChannel.reportError('Error en VideoEncoder (H.264)', err)
+    });
+
+    videoEncoder.configure({
+      codec: 'avc1.64002a',
+      width: targetWidth,
+      height: targetHeight,
+      bitrate: 10_000_000,
+      framerate: fps
+    });
+
+    // 3. Codificar audio AAC si está disponible
+    if (canEncodeAudio && decodedAudioBuffer) {
+      onProgress({
+        percent: 0,
+        currentTime: 0,
+        duration,
+        statusText: 'Codificando pista maestra de audio AAC a 48 kHz...'
+      });
+      await encodeAudioBufferToMuxer(decodedAudioBuffer, muxer, abortSignal);
+    }
+
+    // 4. Bucle determinista frame por frame (garantiza 60.00 FPS exactos)
+    const frameDurationMicros = Math.round(1_000_000 / fps);
+
+    for (let frameIndex = 0; frameIndex < totalFrames; frameIndex++) {
+      throwIfAborted(abortSignal);
+      const encErr = videoErrorChannel.getError();
+      if (encErr) throw encErr;
+
+      const timeSeconds = frameIndex / fps;
+      const { evaluatedNodes, camera } = evaluateSceneFrameAtTime(
+        scene,
+        resolvedNodes,
+        timeSeconds
+      );
+
+      renderInfiniteCanvasFrame(
+        ctx,
+        targetWidth,
+        targetHeight,
+        scene,
+        evaluatedNodes,
+        camera,
+        null,
+        { panX: 0, panY: 0, zoomMultiplier: 1 },
+        {
+          aspectRatio: scene.aspectRatio === '9:16' ? '9:16' : '16:9',
+          dimOutsideFrame: false,
+          showPlayerChrome: false,
+          isExportRender: true,
+          currentTime: timeSeconds,
+          duration,
+          projectTitle: ''
         }
+      );
+
+      const timestampMicros = Math.round(timeSeconds * 1_000_000);
+      const videoFrame = new VideoFrame(offscreenCanvas, {
+        timestamp: timestampMicros,
+        duration: frameDurationMicros
+      });
+
+      const isKeyFrame = frameIndex % 60 === 0;
+      try {
+        videoEncoder.encode(videoFrame, { keyFrame: isKeyFrame });
+      } finally {
+        videoFrame.close();
+      }
+
+      // Evitar saturar la cola interna del codificador de hardware y actualizar progreso
+      if (videoEncoder.encodeQueueSize > 10) {
+        await waitForQueueDrain(videoEncoder, 4, 4, videoErrorChannel, abortSignal);
+      }
+
+      if (frameIndex % 6 === 0 || frameIndex === totalFrames - 1) {
+        const percent = Math.round(((frameIndex + 1) / totalFrames) * 100);
+        const modeTag = isDiskStream ? 'directo a disco' : 'en memoria';
+        onProgress({
+          percent,
+          currentTime: timeSeconds,
+          duration,
+          statusText: `Codificando MP4 (${modeTag}) 60 FPS: Cuadro ${frameIndex + 1}/${totalFrames} (${percent}%)`
+        });
+        await new Promise((r) => setTimeout(r, 0));
       }
     }
 
-    // 2. Sumar pista de voz / locución limpia
-    if (voiceBuf && voiceTrack) {
-      const voiceVol = Math.max(0, Math.min(1, voiceTrack.volume ?? 0.85));
-      const vLeft = voiceBuf.getChannelData(0);
-      const vRight = voiceBuf.numberOfChannels > 1 ? voiceBuf.getChannelData(1) : vLeft;
-      const voiceLen = Math.min(totalFrames, voiceBuf.length);
-      for (let i = 0; i < voiceLen; i++) {
-        mixedLeft[i] += vLeft[i] * voiceVol;
-        mixedRight[i] += vRight[i] * voiceVol;
-      }
+    throwIfAborted(abortSignal);
+    await Promise.race([videoEncoder.flush(), videoErrorChannel.promise]);
+    const finalEncErr = videoErrorChannel.getError();
+    if (finalEncErr) throw finalEncErr;
+
+    safeCloseEncoder(videoEncoder);
+    videoEncoder = null;
+
+    muxer.finalize();
+
+    if (writableStream) {
+      onProgress({
+        percent: 100,
+        currentTime: duration,
+        duration,
+        statusText: 'Cerrando y guardando archivo MP4 en disco...'
+      });
+      await writableStream.close();
+      streamClosedNormally = true;
+      return { mode: 'disk-stream', fileName };
     }
 
-    // 3. Soft-limiter transparente (evita saturación entre muestras al codificar AAC sin distorsión)
-    applyTransparentSoftLimiter(mixedLeft, mixedRight);
+    const bufferTarget = muxerTarget as ArrayBufferTarget;
+    const mp4Blob = new Blob([bufferTarget.buffer], { type: 'video/mp4' });
+    const downloadUrl = URL.createObjectURL(mp4Blob);
+    const a = document.createElement('a');
+    a.href = downloadUrl;
+    a.download = fileName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(downloadUrl), 15_000);
 
-    const outCtx = new OfflineAudioContext(2, totalFrames, sampleRate);
-    const masterBuffer = outCtx.createBuffer(2, totalFrames, sampleRate);
-    masterBuffer.copyToChannel(mixedLeft, 0);
-    masterBuffer.copyToChannel(mixedRight, 1);
-    return masterBuffer;
-  } catch {
-    return null;
-  }
-}
-
-async function fetchAndDecodeAudio(
-  ctx: BaseAudioContext,
-  audioUrl: string
-): Promise<AudioBuffer | null> {
-  try {
-    const response = await fetch(audioUrl);
-    if (!response.ok) return null;
-    const arrayBuffer = await response.arrayBuffer();
-    return await ctx.decodeAudioData(arrayBuffer);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Calcula una envolvente de ganancia 100% continua muestra a muestra (sin saltos ni clics)
- * usando detección RMS con tiempo de retención (`hold`) de 350 ms para no bombear entre palabras
- * y suavizado exponencial de un polo (ataque 60 ms, liberación 550 ms).
- */
-export function computeSmoothVoiceDuckingEnvelope(
-  voiceBuf: { getChannelData: (ch: number) => Float32Array; length: number },
-  totalFrames: number,
-  sampleRate: number,
-  baseVolume: number,
-  duckedVolume: number
-): Float32Array {
-  const voiceCh = voiceBuf.getChannelData(0);
-  const envelope = new Float32Array(totalFrames);
-
-  const hopSamples = Math.max(1, Math.floor(0.01 * sampleRate)); // Ventana de 10 ms
-  const holdSamples = Math.floor(0.35 * sampleRate); // Retener 350 ms en pausas cortas entre palabras
-  const attackCoeff = Math.exp(-1 / (0.06 * sampleRate)); // 60 ms ataque suave
-  const releaseCoeff = Math.exp(-1 / (0.55 * sampleRate)); // 550 ms retorno gradual
-
-  let currentGain = baseVolume;
-  let holdCounter = 0;
-  let sampleIdx = 0;
-
-  while (sampleIdx < totalFrames) {
-    const blockEnd = Math.min(totalFrames, sampleIdx + hopSamples);
-    let voiceActive = false;
-
-    if (sampleIdx < voiceCh.length) {
-      const rmsEnd = Math.min(voiceCh.length, blockEnd);
-      let sumSq = 0;
-      for (let i = sampleIdx; i < rmsEnd; i++) {
-        sumSq += voiceCh[i] * voiceCh[i];
-      }
-      const rms = Math.sqrt(sumSq / Math.max(1, rmsEnd - sampleIdx));
-      if (rms > 0.014) {
-        voiceActive = true;
-      }
+    return { mode: 'blob-download', fileName };
+  } catch (err) {
+    safeCloseEncoder(videoEncoder);
+    if (writableStream && !streamClosedNormally) {
+      await safeAbortWritableStream(writableStream);
     }
-
-    if (voiceActive) {
-      holdCounter = holdSamples;
-    } else if (holdCounter > 0) {
-      holdCounter = Math.max(0, holdCounter - (blockEnd - sampleIdx));
-    }
-
-    const targetGain = holdCounter > 0 ? duckedVolume : baseVolume;
-    const coeff = targetGain < currentGain ? attackCoeff : releaseCoeff;
-
-    for (let i = sampleIdx; i < blockEnd; i++) {
-      currentGain = targetGain + (currentGain - targetGain) * coeff;
-      envelope[i] = currentGain;
-    }
-
-    sampleIdx = blockEnd;
-  }
-
-  return envelope;
-}
-
-function applyTransparentSoftLimiter(left: Float32Array, right: Float32Array): void {
-  const knee = 0.88;
-  const ceiling = 0.96;
-  const span = ceiling - knee;
-
-  for (let i = 0; i < left.length; i++) {
-    const l = left[i];
-    const r = right[i];
-    const absL = Math.abs(l);
-    const absR = Math.abs(r);
-
-    if (absL > knee) {
-      left[i] = Math.sign(l) * (knee + span * Math.tanh((absL - knee) / span));
-    }
-    if (absR > knee) {
-      right[i] = Math.sign(r) * (knee + span * Math.tanh((absR - knee) / span));
-    }
+    throw err;
   }
 }
 
 async function encodeAudioBufferToMuxer(
   audioBuffer: AudioBuffer,
-  muxer: Muxer<ArrayBufferTarget>
+  muxer: Muxer<ArrayBufferTarget | FileSystemWritableFileStreamTarget>,
+  abortSignal?: AbortSignal
 ): Promise<void> {
   const sampleRate = audioBuffer.sampleRate;
   const totalFrames = audioBuffer.length;
   const left = audioBuffer.getChannelData(0);
   const right = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : left;
 
+  const audioErrorChannel = createEncoderErrorChannel();
   const audioEncoder = new AudioEncoder({
-    output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-    error: (err) => console.error('Error en AudioEncoder:', err)
+    output: (chunk, meta) => {
+      try {
+        muxer.addAudioChunk(chunk, meta);
+      } catch (err) {
+        audioErrorChannel.reportError('Error al multiplexar chunk de audio AAC', err);
+      }
+    },
+    error: (err) => audioErrorChannel.reportError('Error en AudioEncoder (AAC)', err)
   });
 
-  audioEncoder.configure({
-    codec: 'mp4a.40.2',
-    numberOfChannels: 2,
-    sampleRate,
-    bitrate: EXPORT_AUDIO_BITRATE
-  });
-
-  // 3072 muestras = 3 tramas AAC exactas (64.000 µs enteros exactos a 48 kHz, sin jitter de redondeo)
-  const chunkSize = 3072;
-  const aacFrameSize = 1024;
-
-  for (let offset = 0; offset < totalFrames; offset += chunkSize) {
-    const remaining = Math.min(chunkSize, totalFrames - offset);
-    // Rellenar el último bloque con silencio hasta múltiplo de 1024 para evitar chasquidos al final
-    const paddedLength =
-      remaining < chunkSize
-        ? Math.ceil(remaining / aacFrameSize) * aacFrameSize
-        : chunkSize;
-
-    const planarData = new Float32Array(paddedLength * 2);
-    planarData.set(left.subarray(offset, offset + remaining), 0);
-    planarData.set(right.subarray(offset, offset + remaining), paddedLength);
-
-    const timestampMicros = Math.round((offset * 1_000_000) / sampleRate);
-    const audioData = new AudioData({
-      format: 'f32-planar',
-      sampleRate,
-      numberOfFrames: paddedLength,
+  try {
+    audioEncoder.configure({
+      codec: 'mp4a.40.2',
       numberOfChannels: 2,
-      timestamp: timestampMicros,
-      data: planarData
+      sampleRate,
+      bitrate: EXPORT_AUDIO_BITRATE
     });
 
-    audioEncoder.encode(audioData);
-    audioData.close();
+    // 3072 muestras = 3 tramas AAC exactas (64.000 µs enteros exactos a 48 kHz, sin jitter de redondeo)
+    const chunkSize = 3072;
+    const aacFrameSize = 1024;
 
-    // Control de cola (backpressure) para que el codificador AAC no descarte paquetes en videos largos
-    if (audioEncoder.encodeQueueSize > 8) {
-      await waitForAudioQueueDrain(audioEncoder);
+    for (let offset = 0; offset < totalFrames; offset += chunkSize) {
+      throwIfAborted(abortSignal);
+      const encErr = audioErrorChannel.getError();
+      if (encErr) throw encErr;
+
+      const remaining = Math.min(chunkSize, totalFrames - offset);
+      // Rellenar el último bloque con silencio hasta múltiplo de 1024 para evitar chasquidos al final
+      const paddedLength =
+        remaining < chunkSize
+          ? Math.ceil(remaining / aacFrameSize) * aacFrameSize
+          : chunkSize;
+
+      const planarData = new Float32Array(paddedLength * 2);
+      planarData.set(left.subarray(offset, offset + remaining), 0);
+      planarData.set(right.subarray(offset, offset + remaining), paddedLength);
+
+      const timestampMicros = Math.round((offset * 1_000_000) / sampleRate);
+      const audioData = new AudioData({
+        format: 'f32-planar',
+        sampleRate,
+        numberOfFrames: paddedLength,
+        numberOfChannels: 2,
+        timestamp: timestampMicros,
+        data: planarData
+      });
+
+      try {
+        audioEncoder.encode(audioData);
+      } finally {
+        audioData.close();
+      }
+
+      // Control de cola (backpressure) para que el codificador AAC no descarte paquetes en videos largos
+      if (audioEncoder.encodeQueueSize > 8) {
+        await waitForQueueDrain(audioEncoder, 4, 2, audioErrorChannel, abortSignal);
+      }
     }
-  }
 
-  await audioEncoder.flush();
-  audioEncoder.close();
+    throwIfAborted(abortSignal);
+    await Promise.race([audioEncoder.flush(), audioErrorChannel.promise]);
+    const finalErr = audioErrorChannel.getError();
+    if (finalErr) throw finalErr;
+  } finally {
+    safeCloseEncoder(audioEncoder);
+  }
 }
 
-function waitForAudioQueueDrain(encoder: AudioEncoder): Promise<void> {
-  return new Promise((resolve) => {
+function waitForQueueDrain(
+  encoder: { encodeQueueSize: number; state: string },
+  targetQueueSize: number,
+  pollMs: number,
+  errorChannel: EncoderErrorChannel,
+  abortSignal?: AbortSignal
+): Promise<void> {
+  return new Promise((resolve, reject) => {
     const check = () => {
-      if (encoder.encodeQueueSize <= 4) {
-        resolve();
-      } else {
-        setTimeout(check, 2);
+      const encErr = errorChannel.getError();
+      if (encErr) {
+        reject(encErr);
+        return;
       }
+      if (abortSignal?.aborted) {
+        reject(new Error('Exportación cancelada por el usuario.'));
+        return;
+      }
+      if (encoder.state === 'closed') {
+        reject(new Error('El codificador multimedia se cerró inesperadamente durante el render.'));
+        return;
+      }
+      if (encoder.encodeQueueSize <= targetQueueSize) {
+        resolve();
+        return;
+      }
+      setTimeout(check, pollMs);
     };
     check();
   });

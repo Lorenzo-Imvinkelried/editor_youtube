@@ -12,6 +12,7 @@ import {
   DslCanvasNode,
   DslFixedSubtitlesConfig,
   DslIntroTourConfig,
+  DslScene,
   YouTubeAspectPreset
 } from '../dsl/dslTypes';
 import { clamp, lerp } from '../shared/math';
@@ -97,6 +98,47 @@ export function computeFullMapOverview(
   return { x: centerX, y: centerY, zoom, rotation: 0 };
 }
 
+export interface IntroTourWindow {
+  startAt: number;
+  endAt: number;
+  landingShotIndex: number;
+  syncToLandingShot: boolean;
+}
+
+/**
+ * Fuente única de verdad para calcular la ventana temporal exacta del vuelo aéreo
+ * (`startAt`, `endAt`) y el índice de la toma donde aterriza la cámara.
+ */
+export function getIntroTourWindow(
+  config: DslIntroTourConfig | undefined,
+  framedTrack: DslCameraKeyframe[]
+): IntroTourWindow | null {
+  if (!config?.enabled || framedTrack.length === 0) {
+    return null;
+  }
+
+  const landingShotIndex = clamp(
+    Math.floor(config.landOnShotIndex ?? 0),
+    0,
+    framedTrack.length - 1
+  );
+  const landingKf = framedTrack[landingShotIndex];
+  const startAt = Math.max(0, config.startAt ?? 0);
+  const syncToLandingShot = Boolean(
+    config.syncToLandingShot && landingShotIndex > 0 && landingKf.at > startAt + 0.8
+  );
+  const endAt = syncToLandingShot
+    ? landingKf.at
+    : startAt + Math.max(2.0, config.duration ?? 7.2);
+
+  return {
+    startAt,
+    endAt,
+    landingShotIndex,
+    syncToLandingShot
+  };
+}
+
 /**
  * Evalúa si el Intro Flythrough está activo en `timeSeconds` y devuelve el estado de cámara.
  * Retorna `null` cuando el vuelo está desactivado o ya terminó.
@@ -110,25 +152,13 @@ export function evaluateIntroTourCamera(
   isLightPaper: boolean,
   fixedSubtitles?: DslFixedSubtitlesConfig
 ): IntroTourCameraResult | null {
-  if (!config?.enabled || framedTrack.length === 0 || nodes.length === 0) {
+  const win = getIntroTourWindow(config, framedTrack);
+  if (!win || !config || nodes.length === 0) {
     return null;
   }
 
-  const landingIdx = clamp(
-    Math.floor(config.landOnShotIndex ?? 0),
-    0,
-    framedTrack.length - 1
-  );
+  const { startAt, endAt, landingShotIndex: landingIdx } = win;
   const landingKf = framedTrack[landingIdx];
-  const startAt = Math.max(0, config.startAt ?? 0);
-
-  let endAt: number;
-  if (config.syncToLandingShot && landingIdx > 0 && landingKf.at > startAt + 0.8) {
-    endAt = landingKf.at;
-  } else {
-    const dur = Math.max(2.0, config.duration ?? 7.2);
-    endAt = startAt + dur;
-  }
 
   if (timeSeconds < startAt || timeSeconds >= endAt) {
     return null;
@@ -221,10 +251,10 @@ export function evaluateIntroTourCamera(
   const screenDist = Math.hypot(dx, dy) * curr.zoom;
   const normalizedVel = clamp((screenDist / (dt * totalDur * 1400)) * maxBlur, 0, 1);
 
-  // Revelado del mapa: todas las fotos visibles con nitidez desde t=0 y se desvanecen suave en el último tercio
+  // Revelado del mapa: todas las fotos visibles con nitidez desde t=0 y se desvanecen suave al llegar a tierra
   let mapRevealOpacity = 0.96;
-  if (u > 0.62) {
-    mapRevealOpacity = lerp(0.96, 0, smootherstep(clamp((u - 0.62) / 0.32, 0, 1)));
+  if (u > 0.72) {
+    mapRevealOpacity = lerp(0.96, 0, smootherstep(clamp((u - 0.72) / 0.26, 0, 1)));
   }
 
   return {
@@ -244,36 +274,20 @@ export function evaluateIntroTourCamera(
 }
 
 /**
- * Ilumina suavemente los nodos futuros del mapa durante el Intro Flythrough para que
- * el espectador vea el Visual Roadmap completo, y los oculta de nuevo al aterrizar en la toma destino.
+ * Compatibilidad simple: ilumina suavemente el mapa durante el Intro Flythrough.
  */
 export function applyIntroTourNodePreview(
   evaluatedNodes: EvaluatedCanvasNode[],
   tourActive: boolean | undefined,
   mapRevealOpacity: number | undefined,
-  landingX?: number,
-  landingY?: number
+  _landingX?: number,
+  _landingY?: number
 ): EvaluatedCanvasNode[] {
   if (!tourActive || !mapRevealOpacity || mapRevealOpacity <= 0.02) {
     return evaluatedNodes;
   }
 
-  const lX = landingX ?? 0;
-  const lY = landingY ?? 0;
-
   return evaluatedNodes.map((item) => {
-    const isLandingCluster =
-      Math.abs(item.node.x - lX) <= 980 && Math.abs(item.node.y - lY) <= 660;
-
-    if (isLandingCluster) {
-      return {
-        ...item,
-        opacity: Math.max(item.opacity, Math.min(1, mapRevealOpacity + 0.15)),
-        scale: item.scale < 0.05 ? 1 : item.scale,
-        textRevealProgress: Math.max(item.textRevealProgress, 1)
-      };
-    }
-
     if (item.opacity >= mapRevealOpacity && item.scale >= 0.9) {
       return item;
     }
@@ -284,6 +298,115 @@ export function applyIntroTourNodePreview(
       scale: item.scale < 0.05 ? 1 : item.scale,
       textRevealProgress: Math.max(item.textRevealProgress, 1)
     };
+  });
+}
+
+/**
+ * Dirige la apariencia del mapa y del nodo de aterrizaje durante el vuelo aéreo y al llegar:
+ * - Durante el vuelo (`introTourActive`): los capítulos lejanos muestran el mapa aéreo y se desvanecen
+ *   al acercarse; en el nodo de aterrizaje el TÍTULO permanece firme (sin desaparecer ni parpadear)
+ *   y la IMAGEN muestra un marco editorial de líneas punteadas reservando su espacio.
+ * - Al aterrizar (`timeSeconds >= endAt`): el título sigue firme en su lugar sin re-animar desde 0,
+ *   y el marco punteado permanece quieto debajo mientras la fotografía real entra dentro de él y
+ *   luego caen las `photoStack` sincronizadas con la narración.
+ */
+export function applyIntroTourLandingVisuals(
+  evaluatedNodes: EvaluatedCanvasNode[],
+  camera: {
+    introTourActive?: boolean;
+    introTourMapReveal?: number;
+    introTourLandingX?: number;
+    introTourLandingY?: number;
+    framedTrack?: DslCameraKeyframe[];
+  },
+  scene: DslScene,
+  timeSeconds: number
+): EvaluatedCanvasNode[] {
+  const framedTrack = camera.framedTrack ?? [];
+  const tourWin = getIntroTourWindow(scene.introTour, framedTrack);
+  if (!tourWin) {
+    return evaluatedNodes;
+  }
+
+  const landingKf = framedTrack[tourWin.landingShotIndex];
+  const lX = typeof landingKf?.x === 'number' ? landingKf.x : (camera.introTourLandingX ?? 0);
+  const lY = typeof landingKf?.y === 'number' ? landingKf.y : (camera.introTourLandingY ?? 0);
+
+  const inFlight = Boolean(camera.introTourActive);
+  const inLandingHandoff =
+    !inFlight &&
+    timeSeconds >= tourWin.endAt - 0.02 &&
+    timeSeconds <= tourWin.endAt + 3.2;
+
+  if (!inFlight && !inLandingHandoff) {
+    return evaluatedNodes;
+  }
+
+  const mapReveal = camera.introTourMapReveal ?? 0;
+
+  return evaluatedNodes.map((item) => {
+    const isLandingCluster =
+      Math.abs(item.node.x - lX) <= 980 && Math.abs(item.node.y - lY) <= 660;
+
+    if (isLandingCluster) {
+      // 1. Título del nodo de aterrizaje: siempre visible y firme (nunca desaparece ni vuelve a aparecer)
+      if (item.node.type === 'text' && item.node.textVariant !== 'editorial-paper') {
+        const isPoppingOut = item.activeActions.includes('popOut');
+        if (!isPoppingOut) {
+          return {
+            ...item,
+            x: item.node.x,
+            y: item.node.y,
+            scale: 1,
+            scaleX: 1,
+            scaleY: 1,
+            rotation: item.node.initialRotation ?? 0,
+            opacity: 1,
+            textRevealProgress: 1
+          };
+        }
+        return item;
+      }
+
+      // 2. Fotografía del nodo de aterrizaje: marco punteado durante el vuelo; al aterrizar entra la foto
+      if (item.node.type === 'image') {
+        if (inFlight) {
+          return {
+            ...item,
+            opacity: 0,
+            hidePhotoContent: true,
+            placeholderFrameOpacity: 0.92
+          };
+        }
+
+        // Al aterrizar, mantener el marco punteado quieto y disolverlo a medida que entra la foto real
+        const frameFade = clamp(0.92 * (1 - item.opacity), 0, 0.92);
+        if (frameFade > 0.01) {
+          return {
+            ...item,
+            placeholderFrameOpacity: frameFade
+          };
+        }
+        return item;
+      }
+
+      return item;
+    }
+
+    // 3. Nodos lejanos del mapa durante el vuelo aéreo
+    if (inFlight && mapReveal > 0.02) {
+      if (item.opacity >= mapReveal && item.scale >= 0.9) {
+        return item;
+      }
+      return {
+        ...item,
+        opacity: Math.max(item.opacity, mapReveal),
+        scale: item.scale < 0.05 ? 1 : item.scale,
+        textRevealProgress: Math.max(item.textRevealProgress, 1)
+      };
+    }
+
+    return item;
   });
 }
 

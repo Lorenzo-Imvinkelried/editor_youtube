@@ -23,6 +23,69 @@ export interface EvaluatedCanvasNode {
   /** Progreso de escritura de texto (0 a 1) para acción typewriter */
   textRevealProgress: number;
   activeActions: string[];
+  /** Opacidad (0..1) del marco editorial punteado que reserva el espacio de una foto al aterrizar */
+  placeholderFrameOpacity?: number;
+  /** Oculta temporalmente el contenido fotográfico mientras dura el vuelo aéreo de intro */
+  hidePhotoContent?: boolean;
+}
+
+interface CachedTimelineIndex {
+  length: number;
+  firstRef: DslTimelineAction | undefined;
+  lastRef: DslTimelineAction | undefined;
+  actionsByTarget: Map<string, DslTimelineAction[]>;
+  typewriterTargets: Set<string>;
+}
+
+const timelineIndexCache = new WeakMap<DslTimelineAction[], CachedTimelineIndex>();
+
+function getTimelineIndex(timeline: DslTimelineAction[]): CachedTimelineIndex {
+  const len = timeline.length;
+  const firstRef = len > 0 ? timeline[0] : undefined;
+  const lastRef = len > 0 ? timeline[len - 1] : undefined;
+  const cached = timelineIndexCache.get(timeline);
+  if (
+    cached &&
+    cached.length === len &&
+    cached.firstRef === firstRef &&
+    cached.lastRef === lastRef
+  ) {
+    return cached;
+  }
+
+  const actionsByTarget = new Map<string, DslTimelineAction[]>();
+  const typewriterTargets = new Set<string>();
+
+  for (let i = 0; i < len; i++) {
+    const act = timeline[i];
+    if (act.action === 'typewriter') {
+      typewriterTargets.add(act.targetId);
+    }
+    let list = actionsByTarget.get(act.targetId);
+    if (!list) {
+      list = [act];
+      actionsByTarget.set(act.targetId, list);
+    } else {
+      list.push(act);
+    }
+  }
+
+  // Ordenar cada micro-lista por `at` una sola vez (normalmente 1–3 acciones por nodo)
+  for (const list of actionsByTarget.values()) {
+    if (list.length > 1) {
+      list.sort((a, b) => a.at - b.at);
+    }
+  }
+
+  const index: CachedTimelineIndex = {
+    length: len,
+    firstRef,
+    lastRef,
+    actionsByTarget,
+    typewriterTargets
+  };
+  timelineIndexCache.set(timeline, index);
+  return index;
 }
 
 export function evaluateNodesAtTime(
@@ -30,7 +93,7 @@ export function evaluateNodesAtTime(
   timeline: DslTimelineAction[],
   timeSeconds: number
 ): EvaluatedCanvasNode[] {
-  const sortedActions = [...timeline].sort((a, b) => a.at - b.at);
+  const index = getTimelineIndex(timeline);
 
   return resolvedNodes.map((node) => {
     let x = node.x;
@@ -41,16 +104,16 @@ export function evaluateNodesAtTime(
     let rotation = node.initialRotation ?? 0;
     let opacity = node.initialOpacity ?? 1;
 
-    const hasTypewriter = sortedActions.some(
-      (a) => a.targetId === node.id && a.action === 'typewriter'
-    );
+    const hasTypewriter = index.typewriterTargets.has(node.id);
     let textRevealProgress = hasTypewriter ? 0 : 1;
 
     const activeActions: string[] = [];
-    const nodeActions = sortedActions.filter((a) => a.targetId === node.id);
+    const nodeActions = index.actionsByTarget.get(node.id);
 
-    for (const act of nodeActions) {
-      if (timeSeconds < act.at) continue;
+    if (nodeActions) {
+      for (let i = 0; i < nodeActions.length; i++) {
+        const act = nodeActions[i];
+        if (timeSeconds < act.at) break;
 
       const duration = Math.max(0.05, act.duration);
       const elapsed = timeSeconds - act.at;
@@ -242,6 +305,7 @@ export function evaluateNodesAtTime(
           }
           break;
         }
+      }
       }
     }
 
