@@ -84,6 +84,7 @@ export function computeNodeWorldBoundsInWindow(
         break;
       }
       case 'popIn':
+      case 'bounceIn':
       case 'spiralIn': {
         // Pequeño colchón para el rebote elástico del resorte cerca de su asentamiento
         maxScale = Math.max(maxScale, 1.06);

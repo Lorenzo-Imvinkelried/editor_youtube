@@ -275,6 +275,35 @@ function auditSinglePass(scene, label, allowSvgFlag) {
       }
     }
 
+    // Verificar continuidad de cámara tras el aterrizaje (cero saltos/glitches por guardFrameBounds)
+    const settleProbeStart = kf.at + Math.min(span * 0.5, Math.max(0.35, kf.duration * 0.58));
+    const settleProbeEnd = Math.min(nextAt - 0.12, settleProbeStart + 1.15);
+    let prevSettledCam = null;
+    for (let pt = settleProbeStart; pt <= settleProbeEnd; pt += 0.08) {
+      const pEvs = evaluateNodesAtTime(resolvedNodes, scene.timeline, pt);
+      const pCam = evaluateCameraAtTime(scene.cameraTrack, resolvedNodes, pt, {
+        timeline: scene.timeline,
+        evaluatedNodes: pEvs,
+        aspectRatio: '16:9',
+        isLightPaper,
+        duration: scene.duration,
+        autoFillFrame: scene.autoFillFrame,
+        motionChoreography: scene.motionChoreography,
+        fixedSubtitles: scene.fixedSubtitles
+      });
+      if (prevSettledCam && (pCam.travelProgress ?? 0) >= 0.999 && (prevSettledCam.travelProgress ?? 0) >= 0.999) {
+        const jumpDist = Math.hypot(pCam.x - prevSettledCam.x, pCam.y - prevSettledCam.y);
+        const jumpZoom = Math.abs(pCam.zoom - prevSettledCam.zoom);
+        if (jumpDist > 12 || jumpZoom > 0.02) {
+          errors.push(
+            \`[\${label}] Toma #\${i + 1} (t=\${pt.toFixed(2)}s): GLITCH/SALTO DE CÁMARA asentada (Δpos=\${jumpDist.toFixed(0)}px, Δzoom=\${jumpZoom.toFixed(3)})\`
+          );
+          break;
+        }
+      }
+      prevSettledCam = pCam;
+    }
+
     // Verificar 0 desbordes de encuadre en 16:9 y 9:16 (respetando la franja de subtítulos fijos)
     for (const ev of visibleInCluster) {
       const out16 = getMaxOverflowPx(ev, cam16, '16:9', isLightPaper, scene.fixedSubtitles);

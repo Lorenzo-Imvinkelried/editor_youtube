@@ -19,6 +19,10 @@ export interface FoleySfxEvent {
   pitchRate: number;
   /** Escala relativa de volumen por tipo de evento */
   gainScale: number;
+  /** Duración máxima deseada (ej. duración exacta del trazo de lápiz) con fade-out suave al final */
+  maxDuration?: number;
+  /** Fracción determinista 0..1 para variar el punto de inicio dentro de muestras largas de lápiz */
+  sliceJitter?: number;
 }
 
 const IMAGE_DROP_ACTIONS = new Set([
@@ -59,11 +63,17 @@ export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
   if (!cfg?.enabled) return [];
 
   const pitchVar = clamp(cfg.pitchVariation ?? 0.05, 0, 0.15);
-  const rawEvents: Array<{ at: number; category: FoleyCategory; gainScale: number }> = [];
+  const rawEvents: Array<{
+    at: number;
+    category: FoleyCategory;
+    gainScale: number;
+    maxDuration?: number;
+  }> = [];
 
-  // 1. Eventos de lápiz / marcador al trazar la línea guía entre nodos
+  // 1. Eventos de lápiz / marcador al trazar la línea guía entre nodos (sincronizados a la duración del viaje)
   if (cfg.pencilOnTravel !== false && scene.motionChoreography?.showGuidePath) {
     const sortedCam = [...scene.cameraTrack].sort((a, b) => a.at - b.at);
+    const dynamicRhythm = Boolean(scene.motionChoreography?.dynamicRhythm);
     for (let i = 1; i < sortedCam.length; i++) {
       const prev = sortedCam[i - 1];
       const curr = sortedCam[i];
@@ -73,10 +83,17 @@ export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
         (curr.y ?? 0) - (prev.y ?? 0)
       );
       if (dist >= 110 || curr.action === 'focusOn') {
+        const isWhip =
+          curr.speedPreset === 'whip' ||
+          curr.easing === 'whipPan' ||
+          (dynamicRhythm && (i % 4 === 0 || dist > 1650));
+        const baseDur = Math.max(0.35, curr.duration || 1.1);
+        const travelDur = isWhip ? Math.max(0.35, baseDur * 0.62) : baseDur;
         rawEvents.push({
-          at: Math.max(0.05, curr.at + 0.04),
+          at: Math.max(0.05, curr.at + 0.03),
           category: 'pencil',
-          gainScale: 0.92
+          gainScale: 0.95,
+          maxDuration: Number(clamp(travelDur, 0.45, 2.2).toFixed(2))
         });
       }
     }
@@ -128,8 +145,9 @@ export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
     if (ev.at - lastAtByCat[ev.category] < MIN_GAP_SAME_CATEGORY_SECONDS) continue;
     lastAtByCat[ev.category] = ev.at;
 
-    // Hash determinista para variación de pitch (±5%) reproducible entre vista previa y MP4
+    // Hash determinista para variación de pitch (±5%) y tramo inicial reproducible entre vista previa y MP4
     const hashUnit = deterministicHashUnit(i * 31 + Math.round(ev.at * 100) + (ev.category === 'pencil' ? 7 : 19));
+    const sliceJitter = deterministicHashUnit(i * 97 + Math.round(ev.at * 131) + 43);
     const pitchRate = Number((1 + (hashUnit * 2 - 1) * pitchVar).toFixed(4));
 
     filtered.push({
@@ -137,7 +155,9 @@ export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
       category: ev.category,
       sampleSeed: Math.floor(hashUnit * 9973) + i,
       pitchRate,
-      gainScale: ev.gainScale
+      gainScale: ev.gainScale,
+      maxDuration: ev.maxDuration,
+      sliceJitter
     });
   }
 

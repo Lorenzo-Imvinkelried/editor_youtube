@@ -20,6 +20,7 @@ import {
 import {
   getFoleyLibraryStatus,
   loadFoleySfxLibrary,
+  previewFoleySample,
   subscribeToFoleyStatus
 } from '../../engine/foleySfxEngine';
 
@@ -83,7 +84,7 @@ export const CameraChoreographyPopover: React.FC<CameraChoreographyPopoverProps>
 
   const foleySfx: DslFoleySfxConfig = scene.foleySfx ?? {
     enabled: false,
-    volume: 0.2,
+    volume: 0.35,
     pitchVariation: 0.05,
     pencilOnTravel: true,
     paperOnDrop: true
@@ -344,12 +345,13 @@ export const CameraChoreographyPopover: React.FC<CameraChoreographyPopoverProps>
               <div className="choreo-field">
                 <span>Volumen mezcla</span>
                 <select
-                  value={String(foleySfx.volume ?? 0.2)}
+                  value={String(foleySfx.volume ?? 0.35)}
                   onChange={(e) => patchFoley({ volume: Number(e.target.value) })}
                 >
-                  <option value="0.14">Muy suave (14%)</option>
-                  <option value="0.2">Equilibrado bajo voz (20%)</option>
-                  <option value="0.3">Presente (30%)</option>
+                  <option value="0.2">Suave bajo voz (20%)</option>
+                  <option value="0.35">Equilibrado (35%)</option>
+                  <option value="0.55">Presente (55%)</option>
+                  <option value="0.8">Fuerte (80%)</option>
                 </select>
               </div>
               <div
@@ -365,15 +367,37 @@ export const CameraChoreographyPopover: React.FC<CameraChoreographyPopoverProps>
                 <span title="Soltá tus .wav/.mp3 en public/sfx/pencil/ y public/sfx/paper/">
                   public/sfx: {foleyStatus.pencilCount} lápiz · {foleyStatus.paperCount} papel
                 </span>
-                <button
-                  type="button"
-                  className="choreo-close-btn"
-                  onClick={() => void handleReloadSfxFolder()}
-                  title="Volver a escanear public/sfx/pencil/ y public/sfx/paper/"
-                  disabled={isReloadingSfx}
-                >
-                  <RefreshCw size={11} />
-                </button>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="choreo-close-btn"
+                    style={{ width: 'auto', padding: '0 6px', fontSize: 10 }}
+                    onClick={() => void previewFoleySample('pencil', foleySfx.volume ?? 0.35)}
+                    disabled={foleyStatus.pencilCount === 0}
+                    title="Escuchar una muestra de lápiz ahora"
+                  >
+                    🔊 Lápiz
+                  </button>
+                  <button
+                    type="button"
+                    className="choreo-close-btn"
+                    style={{ width: 'auto', padding: '0 6px', fontSize: 10 }}
+                    onClick={() => void previewFoleySample('paper', foleySfx.volume ?? 0.35)}
+                    disabled={foleyStatus.paperCount === 0}
+                    title="Escuchar una muestra de papel ahora"
+                  >
+                    🔊 Papel
+                  </button>
+                  <button
+                    type="button"
+                    className="choreo-close-btn"
+                    onClick={() => void handleReloadSfxFolder()}
+                    title="Volver a escanear public/sfx/pencil/ y public/sfx/paper/"
+                    disabled={isReloadingSfx}
+                  >
+                    <RefreshCw size={11} />
+                  </button>
+                </div>
               </div>
             </div>
           )}

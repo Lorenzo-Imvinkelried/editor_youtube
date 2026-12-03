@@ -28,8 +28,11 @@ import {
 import { isSceneLightPaper } from './engine/backgroundRenderer';
 import { evaluateCameraAtTime } from './engine/cameraEvaluator';
 import {
+  installFoleyAutoUnlock,
+  loadFoleySfxLibrary,
   resetFoleyPlaybackCursor,
-  syncFoleyWithTimeline
+  syncFoleyWithTimeline,
+  unlockFoleyAudioContext
 } from './engine/foleySfxEngine';
 import { applyIntroTourNodePreview } from './engine/introTourEvaluator';
 import { evaluateNodesAtTime } from './engine/nodeEvaluator';
@@ -109,6 +112,12 @@ export const App: React.FC = () => {
     animationFrameId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(animationFrameId);
   }, [isPlaying, activeProject]);
+
+  // Desbloquear Web Audio en el primer clic/tecla y precargar las muestras de public/sfx/
+  useEffect(() => {
+    installFoleyAutoUnlock();
+    void loadFoleySfxLibrary();
+  }, []);
 
   // Sincronizar pista de voz, música instrumental y sonidos Foley (lápiz/papel) con el reloj
   useEffect(() => {
@@ -436,6 +445,7 @@ export const App: React.FC = () => {
   };
 
   const handlePlayFromStart = () => {
+    unlockFoleyAudioContext();
     projectAudioController.forceSeek(0);
     resetFoleyPlaybackCursor(-0.02);
     setCurrentTime(0);

@@ -37,6 +37,22 @@ const MAX_SMART_FILL_ZOOM = 2.45;
 const CLUSTER_RADIUS_X = 980;
 const CLUSTER_RADIUS_Y = 660;
 
+const TRANSIENT_ENTRANCE_ACTIONS = new Set([
+  'popIn',
+  'bounceIn',
+  'zoomIn',
+  'fadeIn',
+  'paperDrop',
+  'slideInLeft',
+  'slideInRight',
+  'slideInUp',
+  'slideInDown',
+  'flipIn3D',
+  'unfoldWidth',
+  'blurFadeIn',
+  'spiralIn'
+]);
+
 export function getLogicalViewportSize(aspectRatio: YouTubeAspectPreset): {
   width: number;
   height: number;
@@ -286,18 +302,30 @@ export function guardFrameBounds(
   const safeW = logicalW - padX * 2;
   const safeH = Math.max(200, logicalH - padTop - padBottom);
 
-  // Considerar nodos de la escena actual ya asentados (evitar perseguir un nodo que recién entra por slideIn)
-  const localSettled = evaluatedNodes.filter((item) => {
+  // Evaluar todos los nodos visibles del bloque local. Si CUALQUIER nodo del bloque está
+  // todavía ejecutando una animación de entrada transitoria (slideIn, blurFadeIn, popIn, etc.),
+  // NO sobrescribir el encuadre estable precalculado por autoFrameCameraKeyframes: esto elimina
+  // por completo los saltos/teletransportes de 1–5 cuadros al aterrizar en un nodo.
+  const localCluster = evaluatedNodes.filter((item) => {
     if (isCanvasNarrationCardHidden(item.node, fixedSubtitles)) return false;
-    if (item.opacity < 0.85 || item.scale < 0.5) return false;
-    const isSliding = item.activeActions.some((a) => a.startsWith('slideIn'));
-    if (isSliding) return false;
-    if (camZoom < 0.35) return true;
+    if (camZoom < 0.35) return item.opacity > 0.05;
     return (
-      Math.abs(item.x - camX) <= CLUSTER_RADIUS_X &&
-      Math.abs(item.y - camY) <= CLUSTER_RADIUS_Y
+      Math.abs(item.node.x - camX) <= CLUSTER_RADIUS_X &&
+      Math.abs(item.node.y - camY) <= CLUSTER_RADIUS_Y
     );
   });
+
+  if (
+    localCluster.some((item) =>
+      item.activeActions.some((act) => TRANSIENT_ENTRANCE_ACTIONS.has(act))
+    )
+  ) {
+    return { x: camX, y: camY, zoom: camZoom };
+  }
+
+  const localSettled = localCluster.filter(
+    (item) => item.opacity >= 0.85 && item.scale >= 0.5
+  );
 
   if (localSettled.length === 0) {
     return { x: camX, y: camY, zoom: camZoom };
@@ -344,9 +372,10 @@ export function guardFrameBounds(
     }
   }
 
-  const halfSafeW = safeW / (2 * camZoom);
-  const halfSafeTop = (logicalH * 0.5 - padTop) / camZoom;
-  const halfSafeBottom = (logicalH * 0.5 - padBottom) / camZoom;
+  const tolWorld = 3 / Math.max(0.05, camZoom);
+  const halfSafeW = safeW / (2 * camZoom) + tolWorld;
+  const halfSafeTop = (logicalH * 0.5 - padTop) / camZoom + tolWorld;
+  const halfSafeBottom = (logicalH * 0.5 - padBottom) / camZoom + tolWorld;
 
   const fitsHorizontally = minRelX >= -halfSafeW && maxRelX <= halfSafeW;
   const fitsVertically = minRelY >= -halfSafeTop && maxRelY <= halfSafeBottom;
