@@ -1,23 +1,29 @@
 /**
  * Responsabilidad Única: Calcular el estado exacto de la Cámara Virtual 2.5D
  * (posición x, y, nivel de zoom y ángulo de rotación) en cualquier segundo `t`,
- * integrando el encuadre seguro automático (`cameraAutoFramer`) para que ningún
- * texto ni imagen salga jamás fuera de los bordes del video.
+ * integrando Intro Flythrough (Visual Roadmap), encuadre seguro automático (`cameraAutoFramer`),
+ * zoom-out de contexto (Macro vs Micro), perfiles de velocidad (`smooth` vs `whip-pan`)
+ * y telemetría para línea guía animada y motion blur sutil.
  */
 
 import {
   DslCameraKeyframe,
   DslCanvasNode,
+  DslFixedSubtitlesConfig,
+  DslIntroTourConfig,
+  DslMotionChoreography,
   DslTimelineAction,
+  EasingName,
   YouTubeAspectPreset
 } from '../dsl/dslTypes';
-import { lerp } from '../shared/math';
+import { clamp, lerp } from '../shared/math';
 import {
   autoFrameCameraKeyframes,
   FramingContext,
   guardFrameBounds
 } from './cameraAutoFramer';
 import { evaluateEasing } from './easings';
+import { evaluateIntroTourCamera } from './introTourEvaluator';
 import { EvaluatedCanvasNode } from './nodeEvaluator';
 
 export interface CameraState {
@@ -26,6 +32,20 @@ export interface CameraState {
   zoom: number;
   rotation: number;
   activeTargetId?: string;
+  /** Velocidad normalizada (0..1) durante vuelos rápidos o whip-pans para estela anti-mareo */
+  motionSpeed?: number;
+  /** Dirección de desplazamiento en radianes */
+  motionAngleRad?: number;
+  /** Índice de toma activa y progreso (0..1) del viaje actual para animar la línea guía */
+  activeShotIndex?: number;
+  travelProgress?: number;
+  /** Estado del Intro Flythrough / Visual Roadmap */
+  introTourActive?: boolean;
+  introTourMapReveal?: number;
+  introTourLandingX?: number;
+  introTourLandingY?: number;
+  /** Pista ya auto-encuadrada (reutilizada en O(1) por guidePathRenderer sin recalcular por frame) */
+  framedTrack?: DslCameraKeyframe[];
 }
 
 export interface CameraEvaluationOptions {
@@ -35,42 +55,59 @@ export interface CameraEvaluationOptions {
   isLightPaper?: boolean;
   duration?: number;
   autoFillFrame?: boolean;
+  introTour?: DslIntroTourConfig;
+  motionChoreography?: DslMotionChoreography;
+  fixedSubtitles?: DslFixedSubtitlesConfig;
 }
 
-// Caché en memoria de pistas de cámara ya auto-encuadradas por referencia de escena
 let lastTrackRef: DslCameraKeyframe[] | null = null;
 let lastNodesRef: DslCanvasNode[] | null = null;
 let lastTimelineRef: DslTimelineAction[] | null = null;
 let lastAspect: YouTubeAspectPreset | null = null;
 let lastLight: boolean | null = null;
 let lastAutoFill: boolean | null = null;
+let lastSubtleTilt: boolean | null = null;
+let lastFixedSubKey: string | null = null;
 let cachedFramedTrack: DslCameraKeyframe[] = [];
 
-function getFramedTrackCached(
+/**
+ * Devuelve la pista de cámara auto-encuadrada y cacheada (también usada por `guidePathRenderer`).
+ */
+export function getAutoFramedCameraTrack(
   cameraTrack: DslCameraKeyframe[],
   nodes: DslCanvasNode[],
   timeline: DslTimelineAction[],
-  ctx: FramingContext
+  ctx: FramingContext,
+  subtleTilt = false
 ): DslCameraKeyframe[] {
   const autoFill = ctx.autoFillFrame !== false;
+  const fixedSubKey = `${Boolean(ctx.fixedSubtitles?.enabled)}|${ctx.fixedSubtitles?.hideCanvasNarrationCards !== false}`;
   if (
     cameraTrack === lastTrackRef &&
     nodes === lastNodesRef &&
     timeline === lastTimelineRef &&
     ctx.aspectRatio === lastAspect &&
     ctx.isLightPaper === lastLight &&
-    autoFill === lastAutoFill
+    autoFill === lastAutoFill &&
+    subtleTilt === lastSubtleTilt &&
+    fixedSubKey === lastFixedSubKey
   ) {
     return cachedFramedTrack;
   }
 
-  cachedFramedTrack = autoFrameCameraKeyframes(cameraTrack, nodes, timeline, ctx);
+  const preparedTrack = subtleTilt
+    ? applySubtleOrganicTilt(cameraTrack)
+    : cameraTrack;
+
+  cachedFramedTrack = autoFrameCameraKeyframes(preparedTrack, nodes, timeline, ctx);
   lastTrackRef = cameraTrack;
   lastNodesRef = nodes;
   lastTimelineRef = timeline;
   lastAspect = ctx.aspectRatio;
   lastLight = ctx.isLightPaper;
   lastAutoFill = autoFill;
+  lastSubtleTilt = subtleTilt;
+  lastFixedSubKey = fixedSubKey;
   return cachedFramedTrack;
 }
 
@@ -84,28 +121,70 @@ export function evaluateCameraAtTime(
   const isLightPaper = options?.isLightPaper ?? true;
   const timeline = options?.timeline ?? [];
   const duration = options?.duration ?? 10;
+  const choreo = options?.motionChoreography;
 
   const state: CameraState = {
     x: 0,
     y: 0,
     zoom: 1,
-    rotation: 0
+    rotation: 0,
+    motionSpeed: 0,
+    motionAngleRad: 0,
+    activeShotIndex: 0,
+    travelProgress: 1
   };
 
   if (nodes.length === 0 && cameraTrack.length === 0) {
     return state;
   }
 
-  const framedTrack = getFramedTrackCached(cameraTrack, nodes, timeline, {
-    aspectRatio,
-    isLightPaper,
-    duration,
-    autoFillFrame: options?.autoFillFrame !== false
-  });
+  const framedTrack = getAutoFramedCameraTrack(
+    cameraTrack,
+    nodes,
+    timeline,
+    {
+      aspectRatio,
+      isLightPaper,
+      duration,
+      autoFillFrame: options?.autoFillFrame !== false,
+      fixedSubtitles: options?.fixedSubtitles
+    },
+    Boolean(choreo?.subtleTilt)
+  );
 
   if (!framedTrack.length) {
     return state;
   }
+
+  // 1. Evaluar primero si la secuencia de Intro Flythrough (Visual Roadmap) está activa en `t`
+  const tour = evaluateIntroTourCamera(
+    options?.introTour,
+    framedTrack,
+    nodes,
+    timeSeconds,
+    aspectRatio,
+    isLightPaper,
+    options?.fixedSubtitles
+  );
+  if (tour) {
+    return {
+      x: tour.x,
+      y: tour.y,
+      zoom: tour.zoom,
+      rotation: tour.rotation,
+      motionSpeed: tour.motionSpeed,
+      motionAngleRad: tour.motionAngleRad,
+      activeShotIndex: tour.landingShotIndex,
+      travelProgress: tour.progress,
+      introTourActive: true,
+      introTourMapReveal: tour.mapRevealOpacity,
+      introTourLandingX: tour.landingX,
+      introTourLandingY: tour.landingY,
+      framedTrack
+    };
+  }
+
+  state.framedTrack = framedTrack;
 
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
   const firstKf = framedTrack[0];
@@ -113,9 +192,8 @@ export function evaluateCameraAtTime(
     const firstPos = resolveKeyframeTargetPosition(firstKf, nodeMap, 0, 0);
     state.x = firstPos.x;
     state.y = firstPos.y;
-    // Zoom inicial sutil hacia adentro (0.985 -> 1.0 del encuadre lleno) sin salir nunca del borde
     state.zoom = (firstKf.zoom ?? 1) * 0.985;
-    state.rotation = 0;
+    state.rotation = firstKf.rotation ?? 0;
     state.activeTargetId = firstKf.targetId ?? firstPos.activeTargetId;
   }
 
@@ -125,23 +203,59 @@ export function evaluateCameraAtTime(
     const keyframe = framedTrack[i];
     if (timeSeconds < keyframe.at) break;
 
-    const resolved = resolveKeyframeTargetPosition(keyframe, nodeMap, state.x, state.y);
-    const targetZoom = typeof keyframe.zoom === 'number' ? keyframe.zoom : state.zoom;
-    const targetRotation = typeof keyframe.rotation === 'number' ? keyframe.rotation : state.rotation;
+    const prevX = state.x;
+    const prevY = state.y;
+    const prevZoom = state.zoom;
+    const prevRot = state.rotation;
 
-    const kfDuration = Math.max(0.05, keyframe.duration);
-    const rawProgress = (timeSeconds - keyframe.at) / kfDuration;
-    if (i > 0 && rawProgress >= 0 && rawProgress < 1) {
+    const resolved = resolveKeyframeTargetPosition(keyframe, nodeMap, prevX, prevY);
+    const targetZoom = typeof keyframe.zoom === 'number' ? keyframe.zoom : prevZoom;
+    const targetRotation =
+      typeof keyframe.rotation === 'number' ? keyframe.rotation : prevRot;
+
+    const dist = Math.hypot(resolved.x - prevX, resolved.y - prevY);
+    const speedPreset = resolveShotSpeedPreset(keyframe, i, dist, choreo);
+    const effectiveEasing = resolveShotEasing(keyframe, speedPreset);
+
+    // En whip-pan acortamos levemente la duración del viaje para un golpe seco y ágil
+    const baseDur = Math.max(0.05, keyframe.duration);
+    const kfDuration = speedPreset === 'whip' ? Math.max(0.32, baseDur * 0.62) : baseDur;
+    const rawProgress = clamp((timeSeconds - keyframe.at) / kfDuration, 0, 1);
+    const eased = evaluateEasing(effectiveEasing, rawProgress);
+
+    const isStackShot = keyframe.transitionStyle === 'stack' || dist < 18;
+    const inTransit = i > 0 && rawProgress > 0 && rawProgress < 1 && !isStackShot;
+    if (inTransit) {
       isCameraTransitioning = true;
     }
 
-    const eased = evaluateEasing(keyframe.easing || 'easeInOutCubic', rawProgress);
-
-    state.x = lerp(state.x, resolved.x, eased);
-    state.y = lerp(state.y, resolved.y, eased);
-    state.zoom = lerp(state.zoom, targetZoom, eased);
-    state.rotation = lerp(state.rotation, targetRotation, eased);
+    state.x = lerp(prevX, resolved.x, eased);
+    state.y = lerp(prevY, resolved.y, eased);
+    state.rotation = lerp(prevRot, targetRotation, eased);
     state.activeTargetId = keyframe.targetId ?? resolved.activeTargetId;
+    state.activeShotIndex = i;
+    state.travelProgress = i === 0 || isStackShot ? 1 : eased;
+
+    // Zoom de contexto (Macro vs Micro): al viajar entre escenas separadas, hace un zoom-out
+    // parabólico sutil que muestra ambos nodos en contexto y vuelve exactamente a targetZoom al aterrizar.
+    let nextZoom = lerp(prevZoom, targetZoom, eased);
+    if (inTransit && shouldApplyMacroBridge(keyframe, i, dist, choreo)) {
+      const dip = Math.sin(Math.PI * eased);
+      const isStrongBridge = keyframe.transitionStyle === 'macro-bridge' || dist > 1400;
+      const bridgeFactor = isStrongBridge ? 0.42 : 0.24;
+      nextZoom *= 1 - bridgeFactor * dip;
+    }
+    state.zoom = Math.max(0.02, nextZoom);
+
+    // Telemetría de velocidad instantánea para estela direccional sutil (solo durante whip-pan o salto largo)
+    if (inTransit) {
+      const peakCurve = Math.sin(Math.PI * rawProgress);
+      const velocityBoost = speedPreset === 'whip' ? 1.0 : dist > 1400 ? 0.52 : 0.22;
+      state.motionSpeed = clamp(peakCurve * velocityBoost, 0, 1);
+      state.motionAngleRad = Math.atan2(resolved.y - prevY, resolved.x - prevX);
+    } else {
+      state.motionSpeed = 0;
+    }
   }
 
   // Resguardo en vivo por si el usuario edita o agrega nodos manualmente fuera de un keyframe
@@ -154,7 +268,8 @@ export function evaluateCameraAtTime(
       options.evaluatedNodes,
       aspectRatio,
       isLightPaper,
-      isCameraTransitioning
+      isCameraTransitioning,
+      options?.fixedSubtitles
     );
     state.x = guarded.x;
     state.y = guarded.y;
@@ -162,6 +277,59 @@ export function evaluateCameraAtTime(
   }
 
   return state;
+}
+
+function applySubtleOrganicTilt(track: DslCameraKeyframe[]): DslCameraKeyframe[] {
+  // Secuencia determinista entre -2.4° y +2.4° (nunca aleatoria para mantener exportación 100% reproducible)
+  const tiltPattern = [0, 1.8, -1.6, 2.2, -2.1, 1.3, -2.4, 1.9, -1.2];
+  return track.map((kf, idx) => {
+    if (idx === 0) return kf;
+    const tilt = tiltPattern[idx % tiltPattern.length];
+    return {
+      ...kf,
+      rotation: tilt
+    };
+  });
+}
+
+function resolveShotSpeedPreset(
+  kf: DslCameraKeyframe,
+  shotIndex: number,
+  dist: number,
+  choreo?: DslMotionChoreography
+): 'smooth' | 'whip' {
+  if (kf.speedPreset) return kf.speedPreset;
+  if (kf.easing === 'whipPan') return 'whip';
+  if (choreo?.dynamicRhythm && shotIndex > 0) {
+    // Ritmo dinámico: cada 4ta toma o salto grande de capítulo aplica un whip-pan ágil
+    if (shotIndex % 4 === 0 || dist > 1650) {
+      return 'whip';
+    }
+  }
+  return choreo?.defaultSpeedPreset ?? 'smooth';
+}
+
+function resolveShotEasing(
+  kf: DslCameraKeyframe,
+  speedPreset: 'smooth' | 'whip'
+): EasingName {
+  if (kf.speedPreset === 'whip') return 'whipPan';
+  if (kf.speedPreset === 'smooth') return 'smoothCinematic';
+  if (speedPreset === 'whip') return 'whipPan';
+  return kf.easing || 'easeInOutCubic';
+}
+
+function shouldApplyMacroBridge(
+  kf: DslCameraKeyframe,
+  shotIndex: number,
+  dist: number,
+  choreo?: DslMotionChoreography
+): boolean {
+  if (kf.transitionStyle === 'stack') return false;
+  if (kf.transitionStyle === 'macro-bridge') return dist > 260;
+  if (choreo?.macroContextZoom && dist > 420) return true;
+  if (choreo?.dynamicRhythm && dist > 900 && shotIndex % 3 === 0) return true;
+  return false;
 }
 
 function resolveKeyframeTargetPosition(

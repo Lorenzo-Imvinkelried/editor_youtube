@@ -87,6 +87,15 @@ export function evaluateNodesAtTime(
           if (scale === 0) scale = 1;
           break;
         }
+        case 'paperDrop': {
+          // Efecto táctil de papel/foto cayendo sobre el escritorio para apilamiento (stacking)
+          const eased = evaluateEasing(act.easing || 'springSmooth', rawProgress, 1.12);
+          opacity = clamp(rawProgress * 3.4, 0, 1);
+          scale = lerp(1.24, 1.0, eased);
+          rotation += (1 - eased) * 5.2;
+          y = node.y - (1 - eased) * 42;
+          break;
+        }
         case 'slideInLeft': {
           const eased = evaluateEasing(act.easing || 'easeOutCubic', rawProgress);
           opacity = clamp(rawProgress * 2.2, 0, 1);

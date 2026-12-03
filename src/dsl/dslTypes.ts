@@ -8,8 +8,103 @@ export type EasingName =
   | 'easeInCubic'
   | 'easeOutCubic'
   | 'easeInOutCubic'
+  | 'smoothCinematic'
+  | 'whipPan'
   | 'springBouncy'
   | 'springSmooth';
+
+export type CameraSpeedPreset = 'smooth' | 'whip';
+
+export type CameraTransitionStyle = 'travel' | 'macro-bridge' | 'stack';
+
+export type IntroTourDirection = 'reverse' | 'forward' | 'overview-dive';
+
+export interface DslIntroTourConfig {
+  enabled: boolean;
+  /** Dirección del vuelo inicial: 'reverse' (Fin -> Nodo 1), 'forward' o 'overview-dive' */
+  direction?: IntroTourDirection;
+  /** Duración en segundos del flythrough (por defecto 4.2s). Si syncToLandingShot es true, se ajusta al inicio de la toma destino. */
+  duration?: number;
+  /** Segundo de inicio del vuelo (por defecto 0) */
+  startAt?: number;
+  /** Índice de la toma en cameraTrack sobre la que aterriza (0 = Nodo 1, 2 = C1 tras presentación) */
+  landOnShotIndex?: number;
+  /** Si es true y landOnShotIndex > 0, sincroniza la duración al segundo exacto de llegada de esa toma (incluso tras Auto-Sync de voz) */
+  syncToLandingShot?: boolean;
+  /** Cantidad de hitos intermedios muestreados en el mapa para un vuelo fluido sin mareo (3 a 8) */
+  waypoints?: number;
+  /** Intensidad de estela direccional / motion blur suave en vuelo rápido (0 a 1) */
+  motionBlurStrength?: number;
+}
+
+export type GuideTravelerStyle = 'pencil' | 'paper-plane' | 'glow-dot' | 'arrow';
+
+export interface DslMotionChoreography {
+  /** Dibuja una línea punteada editorial animada conectando el recorrido entre nodos */
+  showGuidePath?: boolean;
+  /** Color opcional para la línea guía animada */
+  guidePathColor?: string;
+  /** Elemento animado que recorre la punta de la línea guía ('pencil', 'paper-plane', 'glow-dot', 'arrow') */
+  guideTraveler?: GuideTravelerStyle;
+  /** Hace zoom-out de contexto (Macro vs Micro) durante viajes entre escenas para mostrar relación espacial */
+  macroContextZoom?: boolean;
+  /** Alterna ritmo dinámico automático (suave, whip-pan en remates y micro-pausas) para evitar monotonía */
+  dynamicRhythm?: boolean;
+  /** Agrega una inclinación orgánica sutil (-2.4° a +2.4°) tipo recortes sobre mesa de trabajo */
+  subtleTilt?: boolean;
+  /** Velocidad predeterminada de cámara ('smooth' suave o 'whip' rápido/seco) */
+  defaultSpeedPreset?: CameraSpeedPreset;
+}
+
+export type FixedSubtitleStyle = 'cinema-dark' | 'editorial-cream';
+
+export type KeywordHighlightStyle =
+  | 'highlighter-yellow'
+  | 'highlighter-sky'
+  | 'hand-underline'
+  | 'none';
+
+export interface DslFixedSubtitlesConfig {
+  /** Muestra subtítulos fijos en screen-space durante todo el video (plano general, zoom y nodos) */
+  enabled: boolean;
+  /** Oculta las tarjetas largas editorial-paper en el lienzo para evitar duplicación y agrandar fotos (default true) */
+  hideCanvasNarrationCards?: boolean;
+  /** Respiro visual inicial en segundos antes de la primera palabra y subtítulo (ej. 0.8s) */
+  introLeadInSeconds?: number;
+  /** Estilo visual del zócalo fijo inferior */
+  style?: FixedSubtitleStyle;
+  /** Estilo de resaltado animado (de izq. a der.) para palabras marcadas con *palabra* o highlightWords */
+  highlightStyle?: KeywordHighlightStyle;
+}
+
+export interface DslFoleySfxConfig {
+  /** Activa sonidos foley variados desde public/sfx/pencil y public/sfx/paper */
+  enabled: boolean;
+  /** Volumen suave en mezcla (default 0.20 para acompañar la voz sin taparla) */
+  volume?: number;
+  /** Variación de pitch ±% (default 0.05 = ±5%) para evitar el efecto ametralladora */
+  pitchVariation?: number;
+  /** Dispara muestra de lápiz/marcador cuando la cámara traza la línea guía */
+  pencilOnTravel?: boolean;
+  /** Dispara muestra de papel/tarjeta al caer fotos o apilar imágenes en un nodo */
+  paperOnDrop?: boolean;
+}
+
+export interface DslPhotoStackItem {
+  /** URL directa verificada de la fotografía adicional que caerá sobre la pila */
+  src: string;
+  /** Epígrafe opcional impreso en el borde inferior de la nueva foto */
+  label?: string;
+  /** Consulta descriptiva opcional */
+  imageQuery?: string;
+  /** Segundos desde el inicio de la toma hasta que cae esta foto (si se omite, se espacia cada ~3.5s) */
+  delay?: number;
+  /** Rotación sutil aleatoria/determinista sobre el papel (-3° a +3°) */
+  rotation?: number;
+  /** Desplazamiento horizontal/vertical sutil (px) para efecto pila de fotos real */
+  offsetX?: number;
+  offsetY?: number;
+}
 
 export type RelativeDirection = 'rightOf' | 'leftOf' | 'above' | 'below';
 
@@ -103,6 +198,10 @@ export interface DslCanvasNode {
   relativeTo?: RelativePlacement;
   /** Si es true, permite superponer intencionalmente este nodo sin que el motor lo separe */
   allowOverlap?: boolean;
+  /** Pila opcional de fotografías adicionales que caen escalonadas (cada 3–4s) sobre la misma tarjeta */
+  photoStack?: DslPhotoStackItem[];
+  /** Lista opcional de palabras/frases clave a resaltar con marcador orgánico (además de *palabra* en el texto) */
+  highlightWords?: string[];
   initialOpacity?: number;
   initialScale?: number;
   initialRotation?: number;
@@ -114,6 +213,7 @@ export type NodeActionType =
   | 'fadeIn'
   | 'bounceIn'
   | 'zoomIn'
+  | 'paperDrop'
   | 'slideInLeft'
   | 'slideInRight'
   | 'slideInUp'
@@ -167,6 +267,10 @@ export interface DslCameraKeyframe {
   zoom?: number;
   rotation?: number;
   easing?: EasingName;
+  /** Perfil de velocidad para esta toma: 'smooth' (suave/explicativo) o 'whip' (rápido/impacto) */
+  speedPreset?: CameraSpeedPreset;
+  /** Estilo de transición: 'travel' (paneo normal), 'macro-bridge' (zoom-out de contexto) o 'stack' (apilar sin mover cámara) */
+  transitionStyle?: CameraTransitionStyle;
 }
 
 export interface DslAudioTrack {
@@ -226,6 +330,14 @@ export interface DslScene {
   autoAvoidOverlap?: boolean;
   /** Escala automáticamente el zoom de cada toma para llenar la pantalla sin desbordar (por defecto true) */
   autoFillFrame?: boolean;
+  /** Secuencia opcional de Intro Flythrough / Visual Roadmap mostrando el mapa completo antes de aterrizar */
+  introTour?: DslIntroTourConfig;
+  /** Directivas opcionales de coreografía de cámara (línea guía, macro-zoom, tilt y ritmo dinámico) */
+  motionChoreography?: DslMotionChoreography;
+  /** Configuración opcional de subtítulos fijos en pantalla (screen-space) durante todo el video */
+  fixedSubtitles?: DslFixedSubtitlesConfig;
+  /** Configuración opcional de sonidos foley (lápiz y papel variados con variación de pitch ±5%) */
+  foleySfx?: DslFoleySfxConfig;
   gridColor: string;
   audioTrack?: DslAudioTrack;
   /** Pista independiente de música instrumental en bucle inteligente (se mezcla con la voz) */

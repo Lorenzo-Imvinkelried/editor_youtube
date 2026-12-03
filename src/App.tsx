@@ -10,6 +10,10 @@ import {
   BackgroundPresetStyle,
   DslAudioTrack,
   DslCanvasNode,
+  DslFixedSubtitlesConfig,
+  DslFoleySfxConfig,
+  DslIntroTourConfig,
+  DslMotionChoreography,
   DslMusicTrack,
   DslScene,
   YouTubeAspectPreset
@@ -23,6 +27,11 @@ import {
 } from './engine/audioPersistenceStore';
 import { isSceneLightPaper } from './engine/backgroundRenderer';
 import { evaluateCameraAtTime } from './engine/cameraEvaluator';
+import {
+  resetFoleyPlaybackCursor,
+  syncFoleyWithTimeline
+} from './engine/foleySfxEngine';
+import { applyIntroTourNodePreview } from './engine/introTourEvaluator';
 import { evaluateNodesAtTime } from './engine/nodeEvaluator';
 import { resolveSceneOverlaps } from './engine/sceneOverlapSolver';
 import {
@@ -101,17 +110,18 @@ export const App: React.FC = () => {
     return () => cancelAnimationFrame(animationFrameId);
   }, [isPlaying, activeProject]);
 
-  // Sincronizar pista de voz y pista de música instrumental del proyecto activo con el reloj
+  // Sincronizar pista de voz, música instrumental y sonidos Foley (lápiz/papel) con el reloj
   useEffect(() => {
+    const activePlay = isPlaying && !isExportModalOpen;
     projectAudioController.syncWithTimeline(
       activeProject.scene.audioTrack,
-      isPlaying && !isExportModalOpen,
+      activePlay,
       currentTime,
       activeProject.scene.musicTrack
     );
+    syncFoleyWithTimeline(activeProject.scene, activePlay, currentTime);
   }, [
-    activeProject.scene.audioTrack,
-    activeProject.scene.musicTrack,
+    activeProject.scene,
     isPlaying,
     isExportModalOpen,
     currentTime
@@ -126,7 +136,7 @@ export const App: React.FC = () => {
     [activeProject.scene]
   );
 
-  const evaluatedNodes = useMemo(
+  const rawEvaluatedNodes = useMemo(
     () => evaluateNodesAtTime(resolvedNodes, activeProject.scene.timeline, currentTime),
     [resolvedNodes, activeProject.scene.timeline, currentTime]
   );
@@ -135,17 +145,38 @@ export const App: React.FC = () => {
     () =>
       evaluateCameraAtTime(activeProject.scene.cameraTrack, resolvedNodes, currentTime, {
         timeline: activeProject.scene.timeline,
-        evaluatedNodes,
+        evaluatedNodes: rawEvaluatedNodes,
         aspectRatio: activeProject.scene.aspectRatio,
         isLightPaper: isSceneLightPaper(activeProject.scene),
         duration: activeProject.scene.duration,
-        autoFillFrame: activeProject.scene.autoFillFrame
+        autoFillFrame: activeProject.scene.autoFillFrame,
+        introTour: activeProject.scene.introTour,
+        motionChoreography: activeProject.scene.motionChoreography,
+        fixedSubtitles: activeProject.scene.fixedSubtitles
       }),
     [
       activeProject.scene,
       resolvedNodes,
-      evaluatedNodes,
+      rawEvaluatedNodes,
       currentTime
+    ]
+  );
+
+  const evaluatedNodes = useMemo(
+    () =>
+      applyIntroTourNodePreview(
+        rawEvaluatedNodes,
+        cameraState.introTourActive,
+        cameraState.introTourMapReveal,
+        cameraState.introTourLandingX,
+        cameraState.introTourLandingY
+      ),
+    [
+      rawEvaluatedNodes,
+      cameraState.introTourActive,
+      cameraState.introTourMapReveal,
+      cameraState.introTourLandingX,
+      cameraState.introTourLandingY
     ]
   );
 
@@ -386,6 +417,31 @@ export const App: React.FC = () => {
     }));
   };
 
+  const handleUpdateCameraDirectives = (
+    introTour: DslIntroTourConfig | undefined,
+    motionChoreography: DslMotionChoreography | undefined,
+    fixedSubtitles?: DslFixedSubtitlesConfig,
+    foleySfx?: DslFoleySfxConfig
+  ) => {
+    updateActiveProject((proj) => ({
+      ...proj,
+      scene: {
+        ...proj.scene,
+        introTour,
+        motionChoreography,
+        fixedSubtitles: fixedSubtitles !== undefined ? fixedSubtitles : proj.scene.fixedSubtitles,
+        foleySfx: foleySfx !== undefined ? foleySfx : proj.scene.foleySfx
+      }
+    }));
+  };
+
+  const handlePlayFromStart = () => {
+    projectAudioController.forceSeek(0);
+    resetFoleyPlaybackCursor(-0.02);
+    setCurrentTime(0);
+    setIsPlaying(true);
+  };
+
   const selectedNode = useMemo(
     () => resolvedNodes.find((n) => n.id === selectedNodeId) || null,
     [resolvedNodes, selectedNodeId]
@@ -419,6 +475,8 @@ export const App: React.FC = () => {
           camera={cameraState}
           selectedNodeId={selectedNodeId}
           onSelectNode={setSelectedNodeId}
+          onUpdateCameraDirectives={handleUpdateCameraDirectives}
+          onPlayFromStart={handlePlayFromStart}
         />
 
         <ProjectInspectorPanel

@@ -3,17 +3,29 @@
  * perfectamente centrado y redimensionado automáticamente con ResizeObserver.
  */
 
-import React, { useEffect, useRef, useState } from 'react';
-import { Eye, Lock, RotateCcw, Unlock } from 'lucide-react';
-import { DslScene, YouTubeAspectPreset } from '../../dsl/dslTypes';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Eye, Image as ImageIcon, Lock, RotateCcw, Unlock } from 'lucide-react';
+import {
+  DslFixedSubtitlesConfig,
+  DslFoleySfxConfig,
+  DslIntroTourConfig,
+  DslMotionChoreography,
+  DslScene,
+  YouTubeAspectPreset
+} from '../../dsl/dslTypes';
 import { CameraState } from '../../engine/cameraEvaluator';
 import {
   hitTestCanvasNode,
   renderInfiniteCanvasFrame,
   ViewportTransformOverride
 } from '../../engine/canvasRenderer';
-import { subscribeToImageLoads } from '../../engine/imageCache';
+import {
+  preloadSceneAerialThumbnails,
+  subscribeToImageLoads
+} from '../../engine/imageCache';
 import { EvaluatedCanvasNode } from '../../engine/nodeEvaluator';
+import { collectAllSceneImageSources } from '../../engine/photoStackRenderer';
+import { CameraChoreographyPopover } from './CameraChoreographyPopover';
 
 interface InfiniteCanvasViewportProps {
   projectTitle: string;
@@ -23,6 +35,13 @@ interface InfiniteCanvasViewportProps {
   camera: CameraState;
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string | null) => void;
+  onUpdateCameraDirectives: (
+    introTour: DslIntroTourConfig | undefined,
+    motionChoreography: DslMotionChoreography | undefined,
+    fixedSubtitles?: DslFixedSubtitlesConfig,
+    foleySfx?: DslFoleySfxConfig
+  ) => void;
+  onPlayFromStart: () => void;
 }
 
 export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
@@ -32,13 +51,19 @@ export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
   evaluatedNodes,
   camera,
   selectedNodeId,
-  onSelectNode
+  onSelectNode,
+  onUpdateCameraDirectives,
+  onPlayFromStart
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const [viewportSize, setViewportSize] = useState({ width: 1200, height: 700 });
   const [imageLoadTick, setImageLoadTick] = useState(0);
+  const [aerialProgress, setAerialProgress] = useState<{ ready: number; total: number }>({
+    ready: 0,
+    total: 0
+  });
   const [manualOverride, setManualOverride] = useState<ViewportTransformOverride>({
     panX: 0,
     panY: 0,
@@ -71,24 +96,93 @@ export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
     return () => observer.disconnect();
   }, []);
 
-  // Re-renderizar cuando termine de cargar una imagen externa por link
+  // Re-renderizar en lotes suaves (~110ms) cuando llegan imágenes/miniaturas para evitar 80+ renders sueltos
   useEffect(() => {
-    return subscribeToImageLoads(() => setImageLoadTick((t) => t + 1));
+    let batchTimer: number | null = null;
+    const unsubscribe = subscribeToImageLoads(() => {
+      if (batchTimer !== null) return;
+      batchTimer = window.setTimeout(() => {
+        batchTimer = null;
+        setImageLoadTick((t) => t + 1);
+      }, 110);
+    });
+    return () => {
+      unsubscribe();
+      if (batchTimer !== null) {
+        window.clearTimeout(batchTimer);
+      }
+    };
   }, []);
+
+  // Precargar miniaturas aéreas livianas (250px) de toda la escena al abrir/cambiar de proyecto
+  // para que el mapa completo muestre el 100% de las fotos desde 00:00 sin tirones al hacer zoom
+  const sceneImageSources = useMemo(
+    () => collectAllSceneImageSources(scene),
+    [scene]
+  );
+
+  const sceneImageSignature = useMemo(
+    () => sceneImageSources.map((s) => s.src || s.imageQuery || '').join('|'),
+    [sceneImageSources]
+  );
+
+  useEffect(() => {
+    if (sceneImageSources.length === 0) {
+      setAerialProgress({ ready: 0, total: 0 });
+      return;
+    }
+
+    const controller = new AbortController();
+    let lastProgressUpdateMs = 0;
+    setAerialProgress({ ready: 0, total: sceneImageSources.length });
+
+    void preloadSceneAerialThumbnails(sceneImageSources, {
+      priorityFullResCount: 3,
+      signal: controller.signal,
+      onProgress: (ready, total) => {
+        if (controller.signal.aborted) return;
+        const now = performance.now();
+        if (ready >= total || now - lastProgressUpdateMs >= 160) {
+          lastProgressUpdateMs = now;
+          setAerialProgress({ ready, total });
+        }
+      }
+    }).then(() => {
+      if (!controller.signal.aborted) {
+        setAerialProgress((prev) => ({ ready: prev.total, total: prev.total }));
+        setImageLoadTick((t) => t + 1);
+      }
+    });
+
+    return () => {
+      controller.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sceneImageSignature]);
+
+  // Redimensionar la textura física del canvas SOLO cuando cambia el tamaño del contenedor (evita tirones a 60 FPS)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.max(1, Math.round(viewportSize.width * dpr));
+    const targetH = Math.max(1, Math.round(viewportSize.height * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+  }, [viewportSize]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = viewportSize.width * dpr;
-    canvas.height = viewportSize.height * dpr;
-
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const dpr = window.devicePixelRatio || 1;
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderInfiniteCanvasFrame(
       ctx,
       viewportSize.width,
@@ -217,6 +311,21 @@ export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
 
       {/* Controles flotantes discretos abajo a la derecha sin tapar ni descentrar el cuadro */}
       <div className="viewport-corner-controls">
+        {aerialProgress.total > 0 && aerialProgress.ready < aerialProgress.total && (
+          <span
+            className="corner-pill-btn"
+            style={{ cursor: 'default', opacity: 0.9 }}
+            title="Precargando miniaturas aéreas de todo el mapa visual"
+          >
+            <ImageIcon size={12} />
+            Mapa {aerialProgress.ready}/{aerialProgress.total}
+          </span>
+        )}
+        <CameraChoreographyPopover
+          scene={scene}
+          onUpdateCameraDirectives={onUpdateCameraDirectives}
+          onPlayFromStart={onPlayFromStart}
+        />
         <button
           type="button"
           className={`corner-pill-btn ${isCanvasLocked ? 'locked' : 'active'}`}

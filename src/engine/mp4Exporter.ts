@@ -10,8 +10,11 @@ import { resolveSceneLayout } from '../dsl/layoutResolver';
 import { isSceneLightPaper } from './backgroundRenderer';
 import { evaluateCameraAtTime } from './cameraEvaluator';
 import { renderInfiniteCanvasFrame } from './canvasRenderer';
+import { mixFoleyEventsIntoMasterPcm } from './foleySfxEngine';
 import { preloadAllSceneImages } from './imageCache';
+import { applyIntroTourNodePreview } from './introTourEvaluator';
 import { evaluateNodesAtTime } from './nodeEvaluator';
+import { collectAllSceneImageSources } from './photoStackRenderer';
 import { resolveSceneOverlaps } from './sceneOverlapSolver';
 
 export interface Mp4ExportProgress {
@@ -97,16 +100,16 @@ async function exportDeterministicWebCodecsMp4(params: DeterministicExportParams
     abortSignal
   } = params;
 
-  // 0. Precargar el 100% de las fotografías reales antes del cuadro 0 para evitar siluetas vacías
-  const imageNodes = resolvedNodes.filter((n) => n.type === 'image');
-  if (imageNodes.length > 0) {
+  // 0. Precargar el 100% de las fotografías reales (incluidas pilas photoStack) antes del cuadro 0
+  const allImageSources = collectAllSceneImageSources(scene);
+  if (allImageSources.length > 0) {
     onProgress({
       percent: 0,
       currentTime: 0,
       duration,
-      statusText: `Precargando ${imageNodes.length} fotografías reales antes de codificar...`
+      statusText: `Precargando ${allImageSources.length} fotografías reales antes de codificar...`
     });
-    await preloadAllSceneImages(imageNodes, (done, total) => {
+    await preloadAllSceneImages(allImageSources, (done, total) => {
       onProgress({
         percent: 0,
         currentTime: 0,
@@ -116,16 +119,17 @@ async function exportDeterministicWebCodecsMp4(params: DeterministicExportParams
     });
   }
 
-  // 1. Si hay pista de audio, decodificarla primero en memoria para muxearla con precisión exacta
+  // 1. Si hay pista de voz, música o sonidos Foley locales, decodificar y mezclar a 48 kHz
   let decodedAudioBuffer: AudioBuffer | null = null;
-  if (scene.audioTrack?.src || scene.musicTrack?.src) {
+  if (scene.audioTrack?.src || scene.musicTrack?.src || scene.foleySfx?.enabled) {
     onProgress({
       percent: 0,
       currentTime: 0,
       duration,
-      statusText: 'Mezclando pistas de audio y música instrumental del proyecto...'
+      statusText: 'Mezclando pistas de voz, música y sonidos Foley del proyecto...'
     });
     decodedAudioBuffer = await renderProjectMasterAudioMix(
+      scene,
       scene.audioTrack,
       scene.musicTrack,
       duration
@@ -181,15 +185,25 @@ async function exportDeterministicWebCodecsMp4(params: DeterministicExportParams
     }
 
     const timeSeconds = frameIndex / fps;
-    const evaluatedNodes = evaluateNodesAtTime(resolvedNodes, scene.timeline, timeSeconds);
+    const rawEvaluatedNodes = evaluateNodesAtTime(resolvedNodes, scene.timeline, timeSeconds);
     const camera = evaluateCameraAtTime(scene.cameraTrack, resolvedNodes, timeSeconds, {
       timeline: scene.timeline,
-      evaluatedNodes,
+      evaluatedNodes: rawEvaluatedNodes,
       aspectRatio: scene.aspectRatio,
       isLightPaper: isSceneLightPaper(scene),
       duration,
-      autoFillFrame: scene.autoFillFrame
+      autoFillFrame: scene.autoFillFrame,
+      introTour: scene.introTour,
+      motionChoreography: scene.motionChoreography,
+      fixedSubtitles: scene.fixedSubtitles
     });
+    const evaluatedNodes = applyIntroTourNodePreview(
+      rawEvaluatedNodes,
+      camera.introTourActive,
+      camera.introTourMapReveal,
+      camera.introTourLandingX,
+      camera.introTourLandingY
+    );
 
     renderInfiniteCanvasFrame(
       ctx,
@@ -268,6 +282,7 @@ const EXPORT_AUDIO_SAMPLE_RATE = 48000;
 const EXPORT_AUDIO_BITRATE = 192_000;
 
 async function renderProjectMasterAudioMix(
+  scene: DslScene,
   voiceTrack: DslAudioTrack | undefined,
   musicTrack: DslMusicTrack | undefined,
   durationSeconds: number
@@ -283,10 +298,20 @@ async function renderProjectMasterAudioMix(
       musicTrack?.src ? fetchAndDecodeAudio(decodeCtx, musicTrack.src) : Promise.resolve(null)
     ]);
 
-    if (!voiceBuf && !musicBuf) return null;
-
     const mixedLeft = new Float32Array(totalFrames);
     const mixedRight = new Float32Array(totalFrames);
+
+    // 0. Mezclar muestras locales de lápiz y papel (public/sfx/) con pitch ±5%
+    const hasFoley = await mixFoleyEventsIntoMasterPcm(
+      scene,
+      decodeCtx,
+      mixedLeft,
+      mixedRight,
+      sampleRate,
+      totalFrames
+    );
+
+    if (!voiceBuf && !musicBuf && !hasFoley) return null;
 
     // 1. Mezclar pista de música instrumental con envolvente de auto-ducking continua (0 clics)
     if (musicBuf && musicTrack) {

@@ -18,6 +18,10 @@ const MAX_RELAX_PASSES = 8;
 
 const ENTRANCE_ACTIONS = new Set([
   'popIn',
+  'fadeIn',
+  'bounceIn',
+  'zoomIn',
+  'paperDrop',
   'slideInLeft',
   'slideInRight',
   'slideInUp',

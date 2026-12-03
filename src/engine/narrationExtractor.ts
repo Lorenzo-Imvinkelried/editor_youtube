@@ -6,6 +6,7 @@
  */
 
 import { DslCanvasNode, DslScene } from '../dsl/dslTypes';
+import { stripHighlightMarkup } from './keywordHighlightHelper';
 
 export interface SceneNarrationSegment {
   index: number;
@@ -154,7 +155,7 @@ function pickBestNarrationNode(
 }
 
 function cleanSpokenText(raw: string): string {
-  return raw
+  return stripHighlightMarkup(raw)
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -197,7 +198,11 @@ export function retimeSceneToSpokenDurations(
     const voiceDur = Math.max(0.4, spokenDurations[i] ?? 2.5);
     const oldSpan = Math.max(0.5, seg.endAt - seg.startAt);
     const newStart = round2(cursor);
-    const audioStart = round2(newStart + LEAD_IN_SECONDS);
+    const segLeadIn =
+      i === 0 && typeof cloned.fixedSubtitles?.introLeadInSeconds === 'number'
+        ? Math.max(0.1, cloned.fixedSubtitles.introLeadInSeconds)
+        : LEAD_IN_SECONDS;
+    const audioStart = round2(newStart + segLeadIn);
     const audioEnd = round3(audioStart + voiceDur);
 
     // Redondeo siempre HACIA ARRIBA para que el fin de escena jamás acorte la voz ni la pausa

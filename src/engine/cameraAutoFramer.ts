@@ -7,10 +7,15 @@
 import {
   DslCameraKeyframe,
   DslCanvasNode,
+  DslFixedSubtitlesConfig,
   DslTimelineAction,
   YouTubeAspectPreset
 } from '../dsl/dslTypes';
 import { clamp, degToRad } from '../shared/math';
+import {
+  getFixedSubtitleBottomReserve,
+  isCanvasNarrationCardHidden
+} from './fixedSubtitleRenderer';
 import { EvaluatedCanvasNode, evaluateNodesAtTime } from './nodeEvaluator';
 import { computeNodeWorldBoundsInWindow, getNodeLocalExtents } from './nodeBounds';
 
@@ -20,6 +25,8 @@ export interface FramingContext {
   duration: number;
   /** Cuando es true (por defecto), acerca la cámara hasta llenar la pantalla sin pasarse del borde */
   autoFillFrame?: boolean;
+  /** Cuando los subtítulos fijos están activos, reserva la franja inferior y excluye tarjetas editorial-paper ocultas */
+  fixedSubtitles?: DslFixedSubtitlesConfig;
 }
 
 const SAFE_MARGIN_X = 24;
@@ -76,10 +83,15 @@ export function autoFrameCameraKeyframes(
         ];
 
   const { width: logicalW, height: logicalH } = getLogicalViewportSize(context.aspectRatio);
+  const subtitleReserveBottom = getFixedSubtitleBottomReserve(
+    context.aspectRatio,
+    context.fixedSubtitles
+  );
+  const effectiveMarginBottom = SAFE_MARGIN_BOTTOM + subtitleReserveBottom;
   const safeW = Math.max(200, logicalW - SAFE_MARGIN_X * 2);
-  const safeH = Math.max(200, logicalH - SAFE_MARGIN_TOP - SAFE_MARGIN_BOTTOM);
-  // Pequeño sesgo vertical para centrar ópticamente por encima de la barra inferior
-  const opticalBiasY = (SAFE_MARGIN_BOTTOM - SAFE_MARGIN_TOP) * 0.5;
+  const safeH = Math.max(200, logicalH - SAFE_MARGIN_TOP - effectiveMarginBottom);
+  // Desplaza el centro óptico hacia arriba para dejar 100% despejada la franja fija de subtítulos
+  const opticalBiasY = (effectiveMarginBottom - SAFE_MARGIN_TOP) * 0.5;
 
   let prevX = 0;
   let prevY = 0;
@@ -121,9 +133,10 @@ export function autoFrameCameraKeyframes(
       }
     }
 
-    // Filtrar los nodos que pertenecen espacialmente a esta escena (o todos si es toma panorámica)
+    // Filtrar los nodos visibles que pertenecen espacialmente a esta escena (excluyendo párrafos ocultos por subtítulos fijos)
     let clusterNodes = resolvedNodes.filter((n) => {
       if (!visibleIds.has(n.id)) return false;
+      if (isCanvasNarrationCardHidden(n, context.fixedSubtitles)) return false;
       if (isOverviewShot) return true;
       return (
         Math.abs(n.x - anchorX) <= CLUSTER_RADIUS_X &&
@@ -259,7 +272,8 @@ export function guardFrameBounds(
   evaluatedNodes: EvaluatedCanvasNode[],
   aspectRatio: YouTubeAspectPreset,
   isLightPaper: boolean,
-  isCameraTransitioning: boolean
+  isCameraTransitioning: boolean,
+  fixedSubtitles?: DslFixedSubtitlesConfig
 ): { x: number; y: number; zoom: number } {
   if (isCameraTransitioning || evaluatedNodes.length === 0) {
     return { x: camX, y: camY, zoom: camZoom };
@@ -268,12 +282,13 @@ export function guardFrameBounds(
   const { width: logicalW, height: logicalH } = getLogicalViewportSize(aspectRatio);
   const padX = 16;
   const padTop = 14;
-  const padBottom = 18;
+  const padBottom = 18 + getFixedSubtitleBottomReserve(aspectRatio, fixedSubtitles);
   const safeW = logicalW - padX * 2;
-  const safeH = logicalH - padTop - padBottom;
+  const safeH = Math.max(200, logicalH - padTop - padBottom);
 
   // Considerar nodos de la escena actual ya asentados (evitar perseguir un nodo que recién entra por slideIn)
   const localSettled = evaluatedNodes.filter((item) => {
+    if (isCanvasNarrationCardHidden(item.node, fixedSubtitles)) return false;
     if (item.opacity < 0.85 || item.scale < 0.5) return false;
     const isSliding = item.activeActions.some((a) => a.startsWith('slideIn'));
     if (isSliding) return false;

@@ -5,6 +5,7 @@
  */
 
 import { DslCanvasNode, TextShapeVariant } from '../dsl/dslTypes';
+import { stripHighlightMarkup } from './keywordHighlightHelper';
 import { FittedText, FONT_STACK_MAP, fitTextToBox, measureTextWidth } from './textMeasure';
 
 export type TextAlignMode = 'left' | 'center' | 'right';
@@ -72,7 +73,7 @@ export function layoutTextNode(node: DslCanvasNode, isLightPaper: boolean): Text
 }
 
 function computeLayout(node: DslCanvasNode, isLightPaper: boolean): TextNodeLayout {
-  const text = node.text || node.label || 'Texto';
+  const text = stripHighlightMarkup(node.text || node.label || 'Texto');
   const family = node.fontFamily || 'serif';
   const base = node.fontSize || 34;
   const boxW = Math.max(140, node.width || 600);

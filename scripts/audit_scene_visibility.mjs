@@ -45,12 +45,13 @@ import { evaluateNodesAtTime } from '${toPosix(path.join(repoRoot, 'src/engine/n
 import { evaluateCameraAtTime } from '${toPosix(path.join(repoRoot, 'src/engine/cameraEvaluator.ts'))}';
 import { getLogicalViewportSize } from '${toPosix(path.join(repoRoot, 'src/engine/cameraAutoFramer.ts'))}';
 import { isSceneLightPaper } from '${toPosix(path.join(repoRoot, 'src/engine/backgroundRenderer.ts'))}';
+import { getActiveFixedSubtitleAtTime, getFixedSubtitleBottomReserve, isCanvasNarrationCardHidden } from '${toPosix(path.join(repoRoot, 'src/engine/fixedSubtitleRenderer.ts'))}';
 import { getNodeLocalExtents } from '${toPosix(path.join(repoRoot, 'src/engine/nodeBounds.ts'))}';
 import { extractSceneNarrationSegments, retimeSceneToSpokenDurations } from '${toPosix(path.join(repoRoot, 'src/engine/narrationExtractor.ts'))}';
 import { degToRad } from '${toPosix(path.join(repoRoot, 'src/shared/math.ts'))}';
 
 const SUPPORTED_ACTIONS = new Set([
-  'popIn', 'popOut', 'fadeIn', 'bounceIn', 'zoomIn',
+  'popIn', 'popOut', 'fadeIn', 'bounceIn', 'zoomIn', 'paperDrop',
   'slideInLeft', 'slideInRight', 'slideInUp', 'slideInDown',
   'flipIn3D', 'unfoldWidth', 'blurFadeIn', 'spiralIn',
   'moveTo', 'rotateTo', 'scaleTo',
@@ -92,8 +93,9 @@ function getWorldBox(item, isLightPaper) {
   return { minX, maxX, minY, maxY };
 }
 
-function getMaxOverflowPx(item, cam, aspectRatio, isLightPaper) {
+function getMaxOverflowPx(item, cam, aspectRatio, isLightPaper, fixedSubtitles) {
   const { width: logicalW, height: logicalH } = getLogicalViewportSize(aspectRatio);
+  const bottomSafeLimit = logicalH - getFixedSubtitleBottomReserve(aspectRatio, fixedSubtitles);
   const ext = getNodeLocalExtents(item.node, isLightPaper);
   const sx = item.scale * (item.scaleX ?? 1);
   const sy = item.scale * (item.scaleY ?? 1);
@@ -118,7 +120,7 @@ function getMaxOverflowPx(item, cam, aspectRatio, isLightPaper) {
     const wy = ry + lx * nSin + ly * nCos - cam.y;
     const cx = (wx * cCos - wy * cSin) * cam.zoom + logicalW * 0.5;
     const cy = (wx * cSin + wy * cCos) * cam.zoom + logicalH * 0.5;
-    maxOut = Math.max(maxOut, -cx, cx - logicalW, -cy, cy - logicalH);
+    maxOut = Math.max(maxOut, -cx, cx - logicalW, -cy, cy - bottomSafeLimit);
   }
   return Math.max(0, maxOut);
 }
@@ -176,7 +178,9 @@ function auditSinglePass(scene, label, allowSvgFlag) {
       aspectRatio: '16:9',
       isLightPaper,
       duration: scene.duration,
-      autoFillFrame: scene.autoFillFrame
+      autoFillFrame: scene.autoFillFrame,
+      motionChoreography: scene.motionChoreography,
+      fixedSubtitles: scene.fixedSubtitles
     });
     const cam9 = evaluateCameraAtTime(scene.cameraTrack, resolvedNodes, sampleT, {
       timeline: scene.timeline,
@@ -184,7 +188,9 @@ function auditSinglePass(scene, label, allowSvgFlag) {
       aspectRatio: '9:16',
       isLightPaper,
       duration: scene.duration,
-      autoFillFrame: scene.autoFillFrame
+      autoFillFrame: scene.autoFillFrame,
+      motionChoreography: scene.motionChoreography,
+      fixedSubtitles: scene.fixedSubtitles
     });
 
     const isVisible = (ev) =>
@@ -211,8 +217,11 @@ function auditSinglePass(scene, label, allowSvgFlag) {
         Math.abs(ev.node.y - anchorY) <= CLUSTER_RADIUS_Y
     );
 
-    const visibleInCluster = cluster.filter((ev) => isVisible(ev));
-    const hiddenInCluster = cluster.filter((ev) => !isVisible(ev));
+    const renderedCluster = cluster.filter(
+      (ev) => !isCanvasNarrationCardHidden(ev.node, scene.fixedSubtitles)
+    );
+    const visibleInCluster = renderedCluster.filter((ev) => isVisible(ev));
+    const hiddenInCluster = renderedCluster.filter((ev) => !isVisible(ev));
 
     for (const h of hiddenInCluster) {
       // Permitir si el nodo fue deliberadamente sacado con popOut antes de sampleT
@@ -233,14 +242,20 @@ function auditSinglePass(scene, label, allowSvgFlag) {
       (ev) => ev.node.type === 'text' && Boolean((ev.node.text || ev.node.label || '').trim())
     );
     const visibleTitles = visibleTexts.filter((ev) => ev.node.textVariant !== 'editorial-paper');
+    const activeFixedSub = scene.fixedSubtitles?.enabled
+      ? getActiveFixedSubtitleAtTime(scene, sampleT)
+      : null;
 
     if (visibleVisuals.length === 0) {
       errors.push(\`[\${label}] Toma #\${i + 1} (t=\${sampleT.toFixed(2)}s): SIN IMAGEN VISIBLE en pantalla\`);
     }
+    if (scene.fixedSubtitles?.enabled && (!activeFixedSub || !activeFixedSub.text.trim())) {
+      errors.push(\`[\${label}] Toma #\${i + 1} (t=\${sampleT.toFixed(2)}s): SUBTÍTULO FIJO VACÍO en pantalla\`);
+    }
     if (visibleTitles.length === 0 && visibleTexts.length === 0) {
       errors.push(\`[\${label}] Toma #\${i + 1} (t=\${sampleT.toFixed(2)}s): SIN TÍTULO NI TEXTO VISIBLE en pantalla\`);
     } else if (
-      cluster.some((ev) => ev.node.type === 'text' && ev.node.textVariant !== 'editorial-paper') &&
+      renderedCluster.some((ev) => ev.node.type === 'text' && ev.node.textVariant !== 'editorial-paper') &&
       visibleTitles.length === 0
     ) {
       errors.push(\`[\${label}] Toma #\${i + 1} (t=\${sampleT.toFixed(2)}s): TÍTULO INVISIBLE en pantalla\`);
@@ -260,10 +275,10 @@ function auditSinglePass(scene, label, allowSvgFlag) {
       }
     }
 
-    // Verificar 0 desbordes de encuadre en 16:9 y 9:16
+    // Verificar 0 desbordes de encuadre en 16:9 y 9:16 (respetando la franja de subtítulos fijos)
     for (const ev of visibleInCluster) {
-      const out16 = getMaxOverflowPx(ev, cam16, '16:9', isLightPaper);
-      const out9 = getMaxOverflowPx(ev, cam9, '9:16', isLightPaper);
+      const out16 = getMaxOverflowPx(ev, cam16, '16:9', isLightPaper, scene.fixedSubtitles);
+      const out9 = getMaxOverflowPx(ev, cam9, '9:16', isLightPaper, scene.fixedSubtitles);
       if (out16 > maxOverflow16) maxOverflow16 = out16;
       if (out9 > maxOverflow9) maxOverflow9 = out9;
       if (out16 > 2) {

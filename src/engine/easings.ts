@@ -18,6 +18,17 @@ export function evaluateEasing(name: EasingName | undefined, rawT: number, overs
       return 1 - Math.pow(1 - t, 3);
     case 'easeInOutCubic':
       return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    case 'smoothCinematic':
+      // Curva quíntica sedosa para explicaciones largas sin aceleraciones bruscas
+      return t < 0.5 ? 16 * Math.pow(t, 5) : 1 - Math.pow(-2 * t + 2, 5) / 2;
+    case 'whipPan': {
+      // Perfil rápido y seco (whip-pan) para remates, datos impactantes o cambios de tema
+      if (t <= 0) return 0;
+      if (t >= 1) return 1;
+      return t < 0.5
+        ? Math.pow(2, 16 * t - 8) / 2
+        : (2 - Math.pow(2, -16 * t + 8)) / 2;
+    }
     case 'springSmooth': {
       const c4 = (2 * Math.PI) / 4.2;
       return t === 0 ? 0 : t === 1 ? 1 : Math.pow(2, -9 * t) * Math.sin((t * 9 - 0.75) * c4) + 1;

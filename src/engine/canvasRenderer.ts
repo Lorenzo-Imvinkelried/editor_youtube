@@ -11,9 +11,15 @@ import {
   renderCinematicBackground
 } from './backgroundRenderer';
 import { CameraState } from './cameraEvaluator';
-import { getOrLoadCanvasImage } from './imageCache';
+import {
+  isCanvasNarrationCardHidden,
+  renderFixedSubtitlesOverlay
+} from './fixedSubtitleRenderer';
+import { renderAnimatedGuidePath } from './guidePathRenderer';
+import { getOrLoadCanvasImage, peekCachedCanvasImage } from './imageCache';
 import { getNodeLocalExtents } from './nodeBounds';
 import { EvaluatedCanvasNode } from './nodeEvaluator';
+import { renderNodePhotoStackOverlay } from './photoStackRenderer';
 import { drawBuiltinVectorIcon } from './svgIcons';
 import { drawRichTextNode } from './textRenderer';
 import {
@@ -87,18 +93,48 @@ export function renderInfiniteCanvasFrame(
   ctx.rotate(degToRad(-camera.rotation));
   ctx.translate(-effectiveCamX, -effectiveCamY);
 
-  // 3. Ordenar por profundidad Z para Parallax 2.5D suave con Frustum Culling
+  // 2.5 Línea guía punteada animada conectando el viaje de cámara debajo de las tarjetas (O(1) sin recalcular)
+  if (
+    (scene.motionChoreography?.showGuidePath || camera.introTourActive) &&
+    camera.framedTrack &&
+    camera.framedTrack.length >= 2
+  ) {
+    renderAnimatedGuidePath(ctx, camera.framedTrack, camera, scene);
+  }
+
+  // 3. Ordenar por profundidad Z para Parallax 2.5D suave con Frustum Culling y LOD rápido en vista aérea
   const sortedByDepth = [...evaluatedNodes].sort((a, b) => a.node.z - b.node.z);
   const cullRadiusWorldX = (width / effectiveZoom) * 0.85 + 750;
   const cullRadiusWorldY = (height / effectiveZoom) * 0.85 + 750;
+  const isAerialOverview =
+    (Boolean(camera.introTourActive) && effectiveZoom < 0.42) || effectiveZoom < 0.22;
+  const landX = camera.introTourLandingX ?? 0;
+  const landY = camera.introTourLandingY ?? 0;
 
   for (const item of sortedByDepth) {
+    // Ocultar tarjetas largas editorial-paper cuando el modo de subtítulos fijos está activo (evita duplicar texto)
+    if (isCanvasNarrationCardHidden(item.node, scene.fixedSubtitles)) {
+      continue;
+    }
+
+    const isLandingCluster =
+      Boolean(camera.introTourActive) &&
+      isAerialOverview &&
+      Math.abs(item.node.x - landX) <= 980 &&
+      Math.abs(item.node.y - landY) <= 660;
+
     if (
+      (!camera.introTourActive || isLandingCluster) &&
       item.node.type === 'image' &&
       Math.abs(item.x - effectiveCamX) < 4200 &&
       Math.abs(item.y - effectiveCamY) < 3200
     ) {
       getOrLoadCanvasImage(item.node.src, item.node.imageQuery);
+      if (item.node.photoStack) {
+        for (const stacked of item.node.photoStack) {
+          getOrLoadCanvasImage(stacked.src, stacked.imageQuery);
+        }
+      }
     }
 
     if (item.opacity <= 0.01 || item.scale <= 0.01) continue;
@@ -116,16 +152,49 @@ export function renderInfiniteCanvasFrame(
       continue;
     }
 
+    // Nivel de Detalle (LOD) en vista de mapa completo: dibuja miniaturas vectoriales limpias en <0.3ms
+    // para los nodos lejanos (evita 164 measureText + 82 clips por cuadro y elimina todo tirón al hacer zoom)
+    const screenW = item.node.width * effectiveZoom * item.scale;
+    if (isAerialOverview && !isLandingCluster && screenW < 220) {
+      drawAerialMiniNodeLOD(ctx, item, finalX, finalY, lightPaper);
+      continue;
+    }
+
     drawSingleCanvasNode(
       ctx,
       item,
       finalX,
       finalY,
       item.node.id === selectedNodeId,
-      lightPaper
+      lightPaper,
+      scene,
+      youtubeOptions.currentTime
     );
   }
   ctx.restore();
+
+  // 3.5 Estela direccional suave anti-mareo durante vuelos rápidos (Intro Flythrough o Whip-Pan)
+  if ((camera.motionSpeed ?? 0) > 0.16) {
+    renderSubtleMotionStreaks(
+      ctx,
+      ytFrame,
+      camera.motionSpeed ?? 0,
+      camera.motionAngleRad ?? 0,
+      lightPaper
+    );
+  }
+
+  // 3.6 Subtítulos editoriales fijos en pantalla (screen-space): siempre legibles en vista previa y MP4
+  if (scene.fixedSubtitles?.enabled) {
+    renderFixedSubtitlesOverlay(
+      ctx,
+      scene,
+      ytFrame,
+      youtubeOptions.currentTime,
+      youtubeOptions.aspectRatio
+    );
+  }
+
   ctx.restore();
 
   // 4. Simulador de Pantalla de YouTube encima del canvas infinito (se omite al exportar MP4)
@@ -142,13 +211,78 @@ export function renderInfiniteCanvasFrame(
   ctx.restore();
 }
 
+function drawAerialMiniNodeLOD(
+  ctx: CanvasRenderingContext2D,
+  evaluated: EvaluatedCanvasNode,
+  renderX: number,
+  renderY: number,
+  isLightPaper: boolean
+): void {
+  const { node, scale, rotation, opacity } = evaluated;
+  const halfW = node.width * 0.5;
+  const halfH = node.height * 0.5;
+  const accent = resolveVintageInkColor(node.color);
+
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  ctx.translate(renderX, renderY);
+  if (Math.abs(rotation) > 0.05) ctx.rotate(degToRad(rotation));
+  if (Math.abs(scale - 1) > 0.01) ctx.scale(scale, scale);
+
+  if (node.type === 'image') {
+    // Miniatura Polaroid ultraliviana (si la imagen ya está en caché la dibuja directo, si no usa tono editorial)
+    ctx.fillStyle = 'rgba(36, 24, 12, 0.22)';
+    ctx.fillRect(-halfW + 14, -halfH + 16, node.width, node.height);
+    ctx.fillStyle = '#fcf8ef';
+    ctx.fillRect(-halfW, -halfH, node.width, node.height);
+
+    const pad = 22;
+    const innerW = node.width - pad * 2;
+    const innerH = node.height - pad * 2 - 36;
+    const cached = peekCachedCanvasImage(node.src, node.imageQuery);
+    if (cached?.aerialThumb) {
+      // Sprite pre-horneado 192×116 aspect-cover: dibuja 80+ fotos reales en <0.5ms sin tirones
+      ctx.drawImage(cached.aerialThumb, -halfW + pad, -halfH + pad, innerW, innerH);
+    } else if (cached && cached.status === 'loaded') {
+      drawImageCover(ctx, cached.img, -halfW + pad, -halfH + pad, innerW, innerH);
+    } else {
+      ctx.fillStyle = '#dfd3ba';
+      ctx.fillRect(-halfW + pad, -halfH + pad, innerW, innerH);
+    }
+    // Cinta kraft superior
+    ctx.fillStyle = 'rgba(222, 196, 145, 0.85)';
+    ctx.fillRect(-62, -halfH - 12, 124, 24);
+  } else if (node.textVariant === 'editorial-paper') {
+    // Recorte editorial miniatura sin medir texto línea por línea
+    ctx.fillStyle = isLightPaper ? '#fbf6ea' : 'rgba(15, 23, 42, 0.85)';
+    ctx.fillRect(-halfW, -halfH, node.width, node.height);
+    ctx.fillStyle = accent;
+    ctx.fillRect(-halfW, -halfH, 10, node.height);
+    ctx.globalAlpha = opacity * 0.32;
+    ctx.fillStyle = isLightPaper ? '#2d241a' : '#cbd5e1';
+    ctx.fillRect(-halfW + 34, -14, node.width * 0.72, 12);
+    ctx.fillRect(-halfW + 34, 8, node.width * 0.56, 12);
+  } else {
+    // Bloque titular limpio sin re-rasterizar fuentes a escala minúscula
+    ctx.fillStyle = accent;
+    ctx.globalAlpha = opacity * 0.82;
+    ctx.fillRect(-halfW * 0.82, -26, node.width * 0.82, 26);
+    ctx.globalAlpha = opacity * 0.38;
+    ctx.fillRect(-halfW * 0.58, 12, node.width * 0.58, 16);
+  }
+
+  ctx.restore();
+}
+
 function drawSingleCanvasNode(
   ctx: CanvasRenderingContext2D,
   evaluated: EvaluatedCanvasNode,
   renderX: number,
   renderY: number,
   isSelected: boolean,
-  isLightPaper: boolean
+  isLightPaper: boolean,
+  scene: DslScene,
+  timeSeconds: number
 ): void {
   const { node, scale, scaleX, scaleY, rotation, opacity, textRevealProgress } = evaluated;
 
@@ -162,6 +296,9 @@ function drawSingleCanvasNode(
     drawRichTextNode(ctx, node, textRevealProgress, isSelected, isLightPaper);
   } else if (node.type === 'image') {
     drawVintagePrintedPhotograph(ctx, node, isSelected, opacity);
+    if (node.photoStack && node.photoStack.length > 0) {
+      renderNodePhotoStackOverlay(ctx, node, scene, timeSeconds, opacity);
+    }
   } else {
     drawVintagePatentSketchCard(ctx, node, isSelected, opacity);
   }
@@ -213,13 +350,18 @@ function drawVintagePrintedPhotograph(
   ctx.fillStyle = '#e5dac3';
   ctx.fillRect(photoX, photoY, photoW, photoH);
 
-  if (cached && cached.status === 'loaded') {
+  const photoSource =
+    cached && cached.status === 'loaded'
+      ? cached.img
+      : cached?.aerialThumb ?? null;
+
+  if (photoSource) {
     ctx.save();
     ctx.beginPath();
     ctx.rect(photoX, photoY, photoW, photoH);
     ctx.clip();
 
-    drawImageCover(ctx, cached.img, photoX, photoY, photoW, photoH);
+    drawImageCover(ctx, photoSource, photoX, photoY, photoW, photoH);
 
     // Veladura cálida de archivo histórico + viñeta interna sutil
     ctx.fillStyle = 'rgba(155, 118, 68, 0.09)';
@@ -326,6 +468,62 @@ function drawVintagePatentSketchCard(
   ctx.restore();
 }
 
+function renderSubtleMotionStreaks(
+  ctx: CanvasRenderingContext2D,
+  ytFrame: { x: number; y: number; width: number; height: number; centerX: number; centerY: number },
+  speed: number,
+  angleRad: number,
+  isLightPaper: boolean
+): void {
+  const intensity = Math.min(1, Math.max(0, (speed - 0.16) / 0.84));
+  if (intensity <= 0.01) return;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(ytFrame.x, ytFrame.y, ytFrame.width, ytFrame.height);
+  ctx.clip();
+
+  // Suavizado periférico tipo túnel cinético para reducir fatiga ocular en paneos rápidos
+  const vignette = ctx.createRadialGradient(
+    ytFrame.centerX,
+    ytFrame.centerY,
+    Math.min(ytFrame.width, ytFrame.height) * 0.25,
+    ytFrame.centerX,
+    ytFrame.centerY,
+    Math.max(ytFrame.width, ytFrame.height) * 0.62
+  );
+  vignette.addColorStop(0, 'rgba(0,0,0,0)');
+  vignette.addColorStop(
+    1,
+    isLightPaper
+      ? `rgba(125, 98, 66, ${(intensity * 0.16).toFixed(3)})`
+      : `rgba(14, 165, 233, ${(intensity * 0.14).toFixed(3)})`
+  );
+  ctx.fillStyle = vignette;
+  ctx.fillRect(ytFrame.x, ytFrame.y, ytFrame.width, ytFrame.height);
+
+  // Líneas de velocidad direccionales muy tenues alineadas al vector real de viaje
+  ctx.translate(ytFrame.centerX, ytFrame.centerY);
+  ctx.rotate(angleRad);
+  ctx.strokeStyle = isLightPaper
+    ? `rgba(110, 84, 52, ${(intensity * 0.11).toFixed(3)})`
+    : `rgba(186, 230, 253, ${(intensity * 0.13).toFixed(3)})`;
+  ctx.lineWidth = 1.6;
+  const span = Math.max(ytFrame.width, ytFrame.height) * 0.6;
+  const streakLen = span * (0.28 + intensity * 0.35);
+
+  for (let i = -3; i <= 3; i++) {
+    if (i === 0) continue;
+    const offsetY = i * (ytFrame.height * 0.13);
+    const shiftX = ((i * 97) % 140) - 70;
+    ctx.beginPath();
+    ctx.moveTo(shiftX - streakLen * 0.5, offsetY);
+    ctx.lineTo(shiftX + streakLen * 0.5, offsetY);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function drawKraftMaskingTape(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -347,14 +545,14 @@ function drawKraftMaskingTape(
 
 function drawImageCover(
   ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement,
+  img: HTMLImageElement | HTMLCanvasElement,
   x: number,
   y: number,
   w: number,
   h: number
 ): void {
-  const iw = img.naturalWidth || img.width || w;
-  const ih = img.naturalHeight || img.height || h;
+  const iw = (img instanceof HTMLImageElement ? img.naturalWidth : img.width) || img.width || w;
+  const ih = (img instanceof HTMLImageElement ? img.naturalHeight : img.height) || img.height || h;
   const imgRatio = iw / Math.max(1, ih);
   const boxRatio = w / Math.max(1, h);
 

@@ -1,0 +1,153 @@
+/**
+ * Responsabilidad Única: Planificar de forma 100% determinista los eventos de sonido Foley
+ * (`pencil` al trazar la línea guía y `paper` al caer fotos o apilar recortes en `photoStack`),
+ * con variación sutil de tono (±5%) y rotación sin repetir dos muestras seguidas.
+ */
+
+import { DslCanvasNode, DslScene } from '../dsl/dslTypes';
+import { clamp } from '../shared/math';
+import { computePhotoStackDropTimings } from './photoStackRenderer';
+
+export type FoleyCategory = 'pencil' | 'paper';
+
+export interface FoleySfxEvent {
+  at: number;
+  category: FoleyCategory;
+  /** Semilla determinista para elegir muestra distinta a la anterior */
+  sampleSeed: number;
+  /** Factor de pitch/velocidad (ej. 0.95 a 1.05 para ±5%) */
+  pitchRate: number;
+  /** Escala relativa de volumen por tipo de evento */
+  gainScale: number;
+}
+
+const IMAGE_DROP_ACTIONS = new Set([
+  'popIn',
+  'paperDrop',
+  'slideInLeft',
+  'slideInRight',
+  'slideInUp',
+  'slideInDown',
+  'flipIn3D',
+  'zoomIn',
+  'bounceIn'
+]);
+
+const MIN_GAP_SAME_CATEGORY_SECONDS = 0.24;
+
+/**
+ * Elige un índice de muestra que nunca repite el inmediatamente anterior cuando hay ≥ 2 audios.
+ */
+export function pickNonRepeatingSampleIndex(
+  sampleCount: number,
+  seed: number,
+  lastIndex: number
+): number {
+  if (sampleCount <= 1) return 0;
+  let idx = Math.abs(seed) % sampleCount;
+  if (idx === lastIndex) {
+    idx = (idx + 1 + (Math.abs(seed >> 3) % (sampleCount - 1))) % sampleCount;
+  }
+  return idx;
+}
+
+/**
+ * Extrae todos los disparos Foley sincronizados con el timeline actual (incluye `AUTOSYNC`).
+ */
+export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
+  const cfg = scene.foleySfx;
+  if (!cfg?.enabled) return [];
+
+  const pitchVar = clamp(cfg.pitchVariation ?? 0.05, 0, 0.15);
+  const rawEvents: Array<{ at: number; category: FoleyCategory; gainScale: number }> = [];
+
+  // 1. Eventos de lápiz / marcador al trazar la línea guía entre nodos
+  if (cfg.pencilOnTravel !== false && scene.motionChoreography?.showGuidePath) {
+    const sortedCam = [...scene.cameraTrack].sort((a, b) => a.at - b.at);
+    for (let i = 1; i < sortedCam.length; i++) {
+      const prev = sortedCam[i - 1];
+      const curr = sortedCam[i];
+      if (curr.transitionStyle === 'stack') continue;
+      const dist = Math.hypot(
+        (curr.x ?? 0) - (prev.x ?? 0),
+        (curr.y ?? 0) - (prev.y ?? 0)
+      );
+      if (dist >= 110 || curr.action === 'focusOn') {
+        rawEvents.push({
+          at: Math.max(0.05, curr.at + 0.04),
+          category: 'pencil',
+          gainScale: 0.92
+        });
+      }
+    }
+  }
+
+  // 2. Eventos de hoja / tarjeta deslizándose al entrar fotos o caer imágenes de una pila
+  if (cfg.paperOnDrop !== false) {
+    const imageNodesById = new Map<string, DslCanvasNode>();
+    for (const node of scene.nodes) {
+      if (node.type === 'image') {
+        imageNodesById.set(node.id, node);
+      }
+    }
+
+    const handledBaseNodes = new Set<string>();
+    const sortedTimeline = [...scene.timeline].sort((a, b) => a.at - b.at);
+    for (const act of sortedTimeline) {
+      if (!IMAGE_DROP_ACTIONS.has(act.action)) continue;
+      if (!imageNodesById.has(act.targetId) || handledBaseNodes.has(act.targetId)) continue;
+      handledBaseNodes.add(act.targetId);
+      rawEvents.push({
+        at: Math.max(0.05, act.at + 0.05),
+        category: 'paper',
+        gainScale: act.action === 'paperDrop' ? 1.08 : 0.95
+      });
+    }
+
+    for (const node of imageNodesById.values()) {
+      if (!node.photoStack || node.photoStack.length === 0) continue;
+      const drops = computePhotoStackDropTimings(node, scene);
+      for (const drop of drops) {
+        rawEvents.push({
+          at: Math.max(0.05, drop.dropAt + 0.03),
+          category: 'paper',
+          gainScale: 1.06
+        });
+      }
+    }
+  }
+
+  rawEvents.sort((a, b) => a.at - b.at);
+
+  const filtered: FoleySfxEvent[] = [];
+  const lastAtByCat: Record<FoleyCategory, number> = { pencil: -10, paper: -10 };
+
+  for (let i = 0; i < rawEvents.length; i++) {
+    const ev = rawEvents[i];
+    if (ev.at > scene.duration - 0.08) continue;
+    if (ev.at - lastAtByCat[ev.category] < MIN_GAP_SAME_CATEGORY_SECONDS) continue;
+    lastAtByCat[ev.category] = ev.at;
+
+    // Hash determinista para variación de pitch (±5%) reproducible entre vista previa y MP4
+    const hashUnit = deterministicHashUnit(i * 31 + Math.round(ev.at * 100) + (ev.category === 'pencil' ? 7 : 19));
+    const pitchRate = Number((1 + (hashUnit * 2 - 1) * pitchVar).toFixed(4));
+
+    filtered.push({
+      at: Number(ev.at.toFixed(3)),
+      category: ev.category,
+      sampleSeed: Math.floor(hashUnit * 9973) + i,
+      pitchRate,
+      gainScale: ev.gainScale
+    });
+  }
+
+  return filtered;
+}
+
+function deterministicHashUnit(seed: number): number {
+  let x = (seed ^ 0x9e3779b9) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b) >>> 0;
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return x / 4294967295;
+}
