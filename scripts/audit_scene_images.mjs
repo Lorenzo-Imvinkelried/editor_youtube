@@ -117,6 +117,39 @@ function extractScenes(scene) {
     }
   }
 
+  const editorialNodes = scene.nodes.filter((n) => n.type === 'editorial' && n.editorial);
+  for (const edNode of editorialNodes) {
+    const prefix = edNode.id.replace(/-visual$/, '');
+    const titleNode = nodeMap.get(`${prefix}-titulo`);
+    const subNode = nodeMap.get(`${prefix}-subtitulo`);
+    const cfg = edNode.editorial;
+
+    const embedded = [];
+    if (cfg.variant === 'stat-callout' && cfg.src) {
+      embedded.push({ tag: 'stat', src: cfg.src, label: cfg.imageLabel || cfg.headline || edNode.label, query: cfg.imageQuery || '' });
+    } else if (cfg.variant === 'versus-split') {
+      if (cfg.left?.src) embedded.push({ tag: 'vs-left', src: cfg.left.src, label: cfg.left.title || '', query: cfg.left.imageQuery || '' });
+      if (cfg.right?.src) embedded.push({ tag: 'vs-right', src: cfg.right.src, label: cfg.right.title || '', query: cfg.right.imageQuery || '' });
+    }
+
+    for (const item of embedded) {
+      const url = item.src || '';
+      const fileName = decodeURIComponent(url.split('?')[0].split('/').pop() || '');
+      results.push({
+        index: runningIndex++,
+        prefix: `${prefix}-${item.tag}`,
+        visualId: `${edNode.id}#${item.tag}`,
+        title: `[EDITORIAL:${item.tag.toUpperCase()}] ${item.label || titleNode?.text || edNode.label || ''}`,
+        subtitle: titleNode?.subtitle || '',
+        narration: subNode?.text || '',
+        caption: item.label || edNode.label || '',
+        imageQuery: item.query,
+        src: url,
+        fileName
+      });
+    }
+  }
+
   return results;
 }
 

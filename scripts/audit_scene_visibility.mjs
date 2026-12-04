@@ -236,7 +236,10 @@ function auditSinglePass(scene, label, allowSvgFlag) {
     }
 
     const visibleVisuals = visibleInCluster.filter(
-      (ev) => ev.node.type === 'image' || (allowSvgFlag && ev.node.type === 'svg')
+      (ev) =>
+        ev.node.type === 'image' ||
+        ev.node.type === 'editorial' ||
+        (allowSvgFlag && ev.node.type === 'svg')
     );
     const visibleTexts = visibleInCluster.filter(
       (ev) => ev.node.type === 'text' && Boolean((ev.node.text || ev.node.label || '').trim())

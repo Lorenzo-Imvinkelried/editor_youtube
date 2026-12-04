@@ -5,6 +5,7 @@
  */
 
 import { DslCanvasNode, TextShapeVariant } from '../dsl/dslTypes';
+import { clamp } from '../shared/math';
 import { stripHighlightMarkup } from './keywordHighlightHelper';
 import { FittedText, FONT_STACK_MAP, fitTextToBox, measureTextWidth } from './textMeasure';
 
@@ -35,6 +36,10 @@ export interface TextNodeLayout {
   divider?: { y: number; width: number };
   box?: { w: number; h: number; rotation: number };
   arc?: { radius: number; offsetY: number; chars: string[]; angles: number[] };
+  /** Insignia circular opcional del logo del canal dibujada junto al título */
+  channelLogo?: { cx: number; cy: number; radius: number };
+  /** Desplazamiento horizontal del bloque de texto para dejar lugar limpio al logo circular */
+  textOffsetX?: number;
   totalChars: number;
   /** Extensión real dibujada relativa al centro del nodo (incluye sombras y rotación de la caja) */
   extents: LocalExtents;
@@ -60,6 +65,7 @@ export function layoutTextNode(node: DslCanvasNode, isLightPaper: boolean): Text
     node.fontSize ?? '',
     node.width,
     node.textAlign ?? '',
+    node.showChannelLogo ? 1 : 0,
     isLightPaper ? 1 : 0
   ].join('\u0001');
 
@@ -143,10 +149,15 @@ function withMain(layout: TextNodeLayout, fit: FittedText, lines: LaidOutLine[])
 
 function layoutTitleWithSubtitle(text: string, node: DslCanvasNode, base: number, boxW: number): TextNodeLayout {
   const align = node.textAlign || 'left';
-  const main = fitTextToBox(text, (s) => `800 ${s}px "Georgia", "Playfair Display", serif`, base, boxW, 2, 0.8);
+  const hasLogo = Boolean(node.showChannelLogo);
+  const logoGap = hasLogo ? 24 : 0;
+  const estDiam = hasLogo ? Math.round(clamp(base * 3.2, 100, 152)) : 0;
+  const textBoxW = hasLogo ? Math.max(220, boxW - Math.round(estDiam * 0.55) - logoGap) : boxW;
+
+  const main = fitTextToBox(text, (s) => `800 ${s}px "Georgia", "Playfair Display", serif`, base, textBoxW, 2, 0.8);
   const lh = main.size * 1.15;
   const sub = node.subtitle
-    ? fitTextToBox(node.subtitle.toUpperCase(), monoFont(700), Math.round(main.size * 0.52), boxW, 2, 0.75)
+    ? fitTextToBox(node.subtitle.toUpperCase(), monoFont(700), Math.round(main.size * 0.52), textBoxW, 2, 0.75)
     : null;
   const gap = main.size * 0.28;
   const subLh = sub ? sub.size * 1.3 : 0;
@@ -157,10 +168,49 @@ function layoutTitleWithSubtitle(text: string, node: DslCanvasNode, base: number
   const lines = placeLines(main, top, lh);
   const mainW = widest(lines);
   const dividerY = top + mainH + gap;
-  const divider = sub ? { y: dividerY, width: Math.min(boxW, 340, Math.max(140, mainW)) } : undefined;
+  const divider = sub ? { y: dividerY, width: Math.min(textBoxW, 340, Math.max(140, mainW)) } : undefined;
   const subLines = sub ? placeLines(sub, dividerY + gap, subLh) : [];
   const blockW = Math.max(mainW, widest(subLines), divider?.width ?? 0);
   const left = alignedLeft(align, blockW);
+
+  let extLeft = left - 2;
+  let extRight = left + blockW + 3;
+  let extTop = top - 3;
+  let extBottom = top + total + 3;
+  let textOffsetX = 0;
+  let channelLogo: { cx: number; cy: number; radius: number } | undefined;
+
+  if (hasLogo) {
+    const logoRadius = Math.round(clamp(Math.max(total * 0.64, main.size * 1.7), 56, 78));
+    const logoDiam = logoRadius * 2;
+    const cy = 0;
+
+    if (align === 'right') {
+      // El texto termina en x=0 (junto a la foto a la derecha); el logo circular va a la izquierda del texto
+      const cx = left - logoGap - logoRadius;
+      channelLogo = { cx, cy, radius: logoRadius };
+      extLeft = Math.min(extLeft, cx - logoRadius - 5);
+    } else if (align === 'left') {
+      // El logo circular arranca en x=0 (respetando el gap con la foto a la izquierda); texto a su derecha
+      const cx = logoRadius;
+      textOffsetX = logoDiam + logoGap;
+      channelLogo = { cx, cy, radius: logoRadius };
+      extLeft = Math.min(extLeft, -5);
+      extRight = Math.max(extRight, textOffsetX + blockW + 4);
+    } else {
+      // Centrado óptico del conjunto [Logo Circular + Título]
+      const combinedW = logoDiam + logoGap + blockW;
+      const startX = -combinedW * 0.5;
+      const cx = startX + logoRadius;
+      textOffsetX = startX + logoDiam + logoGap - -blockW * 0.5;
+      channelLogo = { cx, cy, radius: logoRadius };
+      extLeft = Math.min(extLeft, startX - 5);
+      extRight = Math.max(extRight, startX + combinedW + 5);
+    }
+
+    extTop = Math.min(extTop, cy - logoRadius - 5);
+    extBottom = Math.max(extBottom, cy + logoRadius + 6);
+  }
 
   return {
     ...withMain(emptyLayout('clean-subtitle', align), main, lines),
@@ -168,7 +218,9 @@ function layoutTitleWithSubtitle(text: string, node: DslCanvasNode, base: number
     subSize: sub?.size ?? 0,
     subLines,
     divider,
-    extents: { left: left - 2, right: left + blockW + 3, top: top - 3, bottom: top + total + 3 }
+    channelLogo,
+    textOffsetX,
+    extents: { left: extLeft, right: extRight, top: extTop, bottom: extBottom }
   };
 }
 

@@ -201,10 +201,11 @@ export async function hydrateAllProjectsAudio(
     let nextVoice = bundle.scene.audioTrack;
     let nextMusic = bundle.scene.musicTrack;
 
-    // 1. Hidratar Voz (`audioTrack`)
+    // 1. Hidratar Voz (`audioTrack`, preservando `wordTimings` sincronizados si existían)
     const restoredVoice = await restorePersistedAudio(projectId, 'voice');
     if (restoredVoice) {
       nextVoice = {
+        ...(nextVoice ?? {}),
         name: nextVoice?.name || restoredVoice.name || 'Voz guardada en disco',
         volume: nextVoice?.volume ?? 0.95,
         src: restoredVoice.blobUrl

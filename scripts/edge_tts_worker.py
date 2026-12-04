@@ -1,7 +1,7 @@
 """
 Responsabilidad Única: Worker persistente por stdio (JSON Lines) que sintetiza frases en MP3
-mediante las voces neuronales gratuitas de Microsoft (`edge-tts`) sin reiniciar Python por cada
-escena, manteniendo soporte UTF-8 estricto para español en Windows.
+y captura eventos exactos `WordBoundary` (inicio y duración en milisegundos de cada palabra)
+mediante `edge-tts` sin reiniciar Python por cada escena, con UTF-8 estricto en Windows.
 """
 
 import asyncio
@@ -10,19 +10,43 @@ import json
 import sys
 import edge_tts
 
+TICKS_PER_MS = 10_000.0
 
-async def synthesize_mp3_bytes(text: str, voice: str, rate: str, pitch: str) -> bytes:
+
+async def synthesize_mp3_with_words(
+    text: str, voice: str, rate: str, pitch: str
+) -> tuple[bytes, list[dict]]:
     communicate = edge_tts.Communicate(
         text=text,
         voice=voice,
         rate=rate,
         pitch=pitch,
+        boundary="WordBoundary",
     )
     chunks: list[bytes] = []
+    words: list[dict] = []
+
     async for chunk in communicate.stream():
-        if chunk.get("type") == "audio" and chunk.get("data"):
+        chunk_type = chunk.get("type")
+        if chunk_type == "audio" and chunk.get("data"):
             chunks.append(chunk["data"])
-    return b"".join(chunks)
+        elif chunk_type == "WordBoundary":
+            word_text = str(chunk.get("text") or "").strip()
+            if not word_text:
+                continue
+            offset_ticks = float(chunk.get("offset") or 0)
+            dur_ticks = float(chunk.get("duration") or 0)
+            start_ms = round(offset_ticks / TICKS_PER_MS, 1)
+            duration_ms = round(max(10.0, dur_ticks / TICKS_PER_MS), 1)
+            words.append(
+                {
+                    "text": word_text,
+                    "startMs": start_ms,
+                    "durationMs": duration_ms,
+                }
+            )
+
+    return b"".join(chunks), words
 
 
 async def handle_request(payload: dict) -> dict:
@@ -39,7 +63,7 @@ async def handle_request(payload: dict) -> dict:
     last_error = None
     for attempt in range(2):
         try:
-            mp3_bytes = await synthesize_mp3_bytes(text, voice, rate, pitch)
+            mp3_bytes, words = await synthesize_mp3_with_words(text, voice, rate, pitch)
             if not mp3_bytes:
                 raise RuntimeError("Microsoft Edge TTS devolvió un flujo de audio vacío.")
             return {
@@ -47,6 +71,7 @@ async def handle_request(payload: dict) -> dict:
                 "ok": True,
                 "audioBase64": base64.b64encode(mp3_bytes).decode("ascii"),
                 "byteLength": len(mp3_bytes),
+                "words": words,
             }
         except Exception as exc:
             last_error = exc

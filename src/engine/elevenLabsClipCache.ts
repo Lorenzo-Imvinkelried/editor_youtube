@@ -8,8 +8,11 @@
 import {
   checkClipsPresentOnLocalDisk,
   loadClipBytesFromLocalDisk,
-  saveClipBytesToLocalDisk
+  loadClipWordsFromLocalDisk,
+  saveClipBytesToLocalDisk,
+  saveClipWordsToLocalDisk
 } from './localDiskAudioVault';
+import { RawWordBoundary } from './wordTimingAligner';
 
 const CACHE_DB_NAME = 'infinite_editor_elevenlabs_clip_cache_v1';
 const CACHE_DB_VERSION = 1;
@@ -21,7 +24,13 @@ interface CachedTtsRecord {
   modelId: string;
   textLength: number;
   bytes: ArrayBuffer;
+  wordBoundaries?: RawWordBoundary[];
   createdAt: number;
+}
+
+export interface CachedTtsClipPayload {
+  bytes: ArrayBuffer;
+  wordBoundaries?: RawWordBoundary[];
 }
 
 function normalizeCacheText(text: string): string {
@@ -97,16 +106,12 @@ async function putRecordInIndexedDb(record: CachedTtsRecord): Promise<void> {
   }
 }
 
-/**
- * Recupera una copia fresca (`slice(0)`) de los bytes MP3 cacheados, buscando primero
- * en IndexedDB y luego en disco físico (`projects/<id>/assets/audio/clips/*.mp3`).
- */
-export async function getCachedTtsClipBytes(
+export async function getCachedTtsClipWithWords(
   voiceId: string,
   modelId: string,
   text: string,
   projectId?: string
-): Promise<ArrayBuffer | null> {
+): Promise<CachedTtsClipPayload | null> {
   const key = buildTtsClipCacheKey(voiceId, modelId, text);
   const diskHash = buildTtsClipDiskFileHash(voiceId, modelId, text);
 
@@ -121,30 +126,96 @@ export async function getCachedTtsClipBytes(
     });
     db.close();
     if (record && record.bytes instanceof ArrayBuffer && record.bytes.byteLength > 0) {
-      return record.bytes.slice(0);
+      let words = record.wordBoundaries;
+      if ((!words || words.length === 0) && projectId) {
+        const diskWords = await loadClipWordsFromLocalDisk<RawWordBoundary>(projectId, diskHash);
+        if (diskWords && diskWords.length > 0) words = diskWords;
+      }
+      return {
+        bytes: record.bytes.slice(0),
+        wordBoundaries: words
+      };
     }
   } catch {
     // Continuar hacia respaldo en disco físico
   }
 
-  // 2. Respaldo en disco físico (`projects/<projectId>/assets/audio/clips/<hash>.mp3`)
+  // 2. Respaldo en disco físico (`projects/<projectId>/assets/audio/clips/<hash>.mp3` + `.words.json`)
   if (projectId) {
-    const fromDisk = await loadClipBytesFromLocalDisk(projectId, diskHash);
+    const [fromDisk, diskWords] = await Promise.all([
+      loadClipBytesFromLocalDisk(projectId, diskHash),
+      loadClipWordsFromLocalDisk<RawWordBoundary>(projectId, diskHash)
+    ]);
     if (fromDisk && fromDisk.byteLength > 0) {
-      // Re-hidratar IndexedDB en segundo plano
       void putRecordInIndexedDb({
         key,
         voiceId: voiceId.trim(),
         modelId: modelId.trim(),
         textLength: normalizeCacheText(text).length,
         bytes: fromDisk.slice(0),
+        wordBoundaries: diskWords ?? undefined,
         createdAt: Date.now()
       });
-      return fromDisk.slice(0);
+      return {
+        bytes: fromDisk.slice(0),
+        wordBoundaries: diskWords ?? undefined
+      };
     }
   }
 
   return null;
+}
+
+/**
+ * Recupera una copia fresca (`slice(0)`) de los bytes MP3 cacheados, buscando primero
+ * en IndexedDB y luego en disco físico (`projects/<id>/assets/audio/clips/*.mp3`).
+ */
+export async function getCachedTtsClipBytes(
+  voiceId: string,
+  modelId: string,
+  text: string,
+  projectId?: string
+): Promise<ArrayBuffer | null> {
+  const payload = await getCachedTtsClipWithWords(voiceId, modelId, text, projectId);
+  return payload ? payload.bytes : null;
+}
+
+/**
+ * Guarda simultáneamente los bytes MP3 y sus marcas `WordBoundary` en IndexedDB y disco físico.
+ */
+export async function saveCachedTtsClipWithWords(
+  voiceId: string,
+  modelId: string,
+  text: string,
+  mp3Bytes: ArrayBuffer,
+  wordBoundaries?: RawWordBoundary[],
+  projectId?: string
+): Promise<void> {
+  if (!mp3Bytes || mp3Bytes.byteLength === 0) return;
+
+  const key = buildTtsClipCacheKey(voiceId, modelId, text);
+  const diskHash = buildTtsClipDiskFileHash(voiceId, modelId, text);
+  const validWords =
+    Array.isArray(wordBoundaries) && wordBoundaries.length > 0 ? wordBoundaries : undefined;
+  const record: CachedTtsRecord = {
+    key,
+    voiceId: voiceId.trim(),
+    modelId: modelId.trim(),
+    textLength: normalizeCacheText(text).length,
+    bytes: mp3Bytes.slice(0),
+    wordBoundaries: validWords,
+    createdAt: Date.now()
+  };
+
+  await Promise.all([
+    putRecordInIndexedDb(record),
+    projectId
+      ? saveClipBytesToLocalDisk(projectId, diskHash, mp3Bytes.slice(0))
+      : Promise.resolve(false),
+    projectId && validWords
+      ? saveClipWordsToLocalDisk(projectId, diskHash, validWords)
+      : Promise.resolve(false)
+  ]);
 }
 
 /**
@@ -158,25 +229,7 @@ export async function saveCachedTtsClipBytes(
   mp3Bytes: ArrayBuffer,
   projectId?: string
 ): Promise<void> {
-  if (!mp3Bytes || mp3Bytes.byteLength === 0) return;
-
-  const key = buildTtsClipCacheKey(voiceId, modelId, text);
-  const diskHash = buildTtsClipDiskFileHash(voiceId, modelId, text);
-  const record: CachedTtsRecord = {
-    key,
-    voiceId: voiceId.trim(),
-    modelId: modelId.trim(),
-    textLength: normalizeCacheText(text).length,
-    bytes: mp3Bytes.slice(0),
-    createdAt: Date.now()
-  };
-
-  await Promise.all([
-    putRecordInIndexedDb(record),
-    projectId
-      ? saveClipBytesToLocalDisk(projectId, diskHash, mp3Bytes.slice(0))
-      : Promise.resolve(false)
-  ]);
+  await saveCachedTtsClipWithWords(voiceId, modelId, text, mp3Bytes, undefined, projectId);
 }
 
 /**

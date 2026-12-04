@@ -1,11 +1,18 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { localAudioVaultPlugin } from './viteLocalAudioVaultPlugin.mjs';
+import { localBrandLogoPlugin } from './viteLocalBrandPlugin.mjs';
 import { localEdgeTtsPlugin } from './viteEdgeTtsPlugin.mjs';
 import { localSfxLibraryPlugin } from './viteLocalSfxPlugin.mjs';
 
 export default defineConfig({
-  plugins: [react(), localAudioVaultPlugin(), localEdgeTtsPlugin(), localSfxLibraryPlugin()],
+  plugins: [
+    react(),
+    localAudioVaultPlugin(),
+    localBrandLogoPlugin(),
+    localEdgeTtsPlugin(),
+    localSfxLibraryPlugin()
+  ],
   server: {
     port: 5173
   }

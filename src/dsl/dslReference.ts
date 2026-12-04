@@ -14,7 +14,13 @@ El editor utiliza un lenguaje declarativo JSON diseñado específicamente para s
 
 2. **Nodos en el Canvas Infinito (\`nodes[]\`)**:
    - \`id\`: Identificador único semántico (ej. \`"titulo-principal"\`, \`"foto-infusion"\`).
-   - \`type\`: Usar SIEMPRE \`"text"\` para textos y \`"image"\` (con \`src\` verificado o \`imageQuery\` preciso y coherente con lo narrado) para todos los elementos visuales. **NO generar nodos \`"svg"\` ni íconos vectoriales personalizados.**
+   - \`type\`: Usar \`"text"\` para textos, \`"image"\` (con \`src\` verificado o \`imageQuery\` preciso y coherente con lo narrado) para fotografías y \`"editorial"\` (con \`editorial.variant\`) para bloques visuales de documental que rompen la monotonía:
+     - \`"stat-callout"\`: número gigante animado (\`0 → value\`) + subrayado a mano + titular + foto real opcional (\`src\`).
+     - \`"versus-split"\`: comparación A vs. B lado a lado con 2 fotos reales (\`left.src\`, \`right.src\`), divisor a lápiz, sello \`VS\` y sellos animados verde \`✓\` / terracota \`✕\`.
+     - \`"checklist-card"\`: hoja rayada con ítems que se revelan y tildan a mano proporcionalmente al tiempo de la toma.
+     - \`"editorial-chart"\`: gráfico de curvas suaves trazadas a tinta progresivamente (\`mode: "curve"\`) o barras (\`mode: "bars"\`) sobre papel milimetrado vintage.
+     - **NO generar nodos \`"svg"\` ni íconos vectoriales personalizados.**
+   - \`kenBurns\` (opcional en nodos \`"image"\` / \`"editorial"\`): Micro Ken Burns interno sutil activo por defecto (\`motionChoreography.photoKenBurns !== false\`) que da vida a cada fotografía dentro de su marco sin mover la tarjeta.
    - \`fontFamily\` (para \`type: "text"\`):
      - \`"display"\` (Impact / Montserrat Black — titulares de YouTube)
      - \`"serif"\` (Georgia / Editorial — estilo ensayo)
@@ -22,6 +28,7 @@ El editor utiliza un lenguaje declarativo JSON diseñado específicamente para s
      - \`"handwritten"\` (Manuscrita / apuntes sobre lienzo)
      - \`"sans"\` (Inter — limpia y moderna)
    - \`textVariant\` (formas visuales de texto):
+     - \`"clean-subtitle"\` (Titular editorial con subtítulo; admite \`showChannelLogo: true\` para mostrar el logo circular del canal desde \`public/channel-logo/\` junto al título del primer nodo sin deformarlo ni solapar)
      - \`"3d-pop"\` (Texto 3D extruido con borde grueso)
      - \`"highlight-box"\` (Cinta resaltadora estilo documental Vox)
      - \`"neon-glow"\` (Texto neón luminoso)
@@ -40,8 +47,8 @@ El editor utiliza un lenguaje declarativo JSON diseñado específicamente para s
      - \`introTour\`: \`{ enabled: true, direction: "reverse" | "forward" | "overview-dive", duration: 7.2, landOnShotIndex: 0, syncToLandingShot?: boolean }\` (Visual Roadmap completo con aterrizaje suave).
      - \`motionChoreography\`: \`{ showGuidePath: true, guideTraveler: "pencil" | "paper-plane" | "glow-dot" | "arrow", macroContextZoom: true, dynamicRhythm: true, subtleTilt: true, defaultSpeedPreset: "smooth" | "whip" }\`.
      - \`fixedSubtitles\`: \`{ enabled: true, hideCanvasNarrationCards: true, introLeadInSeconds: 0.8, style: "editorial-cream" | "cinema-dark", highlightStyle: "highlighter-yellow" | "highlighter-sky" | "hand-underline" | "none" }\`. Marcá palabras clave en cualquier texto con \`*palabra clave*\` o \`highlightWords: [...]\` para pintar un resaltador orgánico de izquierda a derecha (los \`*\` se quitan automáticamente antes del TTS).
-     - \`photoStack\` (en nodos \`type: "image"\`): arreglo \`[{ src, label?, delay?, rotation? }]\` para apilar 2–3 fotos con borde blanco, sombra suave y rotación \`±3°\` sobre el mismo nodo cada 3–4s.
+     - \`photoStack\` (en nodos \`type: "image"\`): arreglo \`[{ src, label?, triggerWord?, delay?, rotation? }]\` para apilar 2–3 fotos reales coherentes por nodo según la longitud del texto (~1 foto cada 2.3–3.2s; usar \`triggerWord\` para disparar la caída al milisegundo exacto con \`WordBoundary\` de \`edge-tts\`, u omitir \`delay\` para auto-cadencia proporcional en BASE y AUTOSYNC).
      - \`foleySfx\`: \`{ enabled: true, volume: 0.2, pitchVariation: 0.05, pencilOnTravel: true, paperOnDrop: true }\` (usa muestras de \`public/sfx/pencil/\` y \`public/sfx/paper/\`).
-     - Por toma en \`cameraTrack[]\`: \`speedPreset: "smooth" | "whip"\` y \`transitionStyle: "travel" | "macro-bridge" | "stack"\`.
+     - Por toma en \`cameraTrack[]\`: \`speedPreset: "smooth" | "whip"\` y \`transitionStyle: "travel" | "macro-bridge" | "chapter-zigzag" | "stack"\` (usar \`"chapter-zigzag"\` con \`duration: 2.35\` al iniciar cada capítulo o cambio de tema para trazar un zig-zag lento del lápiz con pausa de respiro de \`2.05s\`).
    - **Locución TTS clara:** las letras sueltas (como \`vitamina C\`, \`vitamina K\`, \`B12\`, \`D3\`) y siglas (\`LDL\`, \`HDL\`, \`ADN\`, \`EGCG\`) se pausan fonéticamente en \`ttsPronunciationFormatter\`, y las preguntas \`¿...?\` deben tener idealmente \`≤ 12\` palabras (planteo breve + \`.\` + pregunta corta) para conservar siempre la elevación natural al final.
 `.trim();

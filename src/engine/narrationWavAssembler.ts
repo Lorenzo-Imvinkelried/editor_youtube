@@ -9,6 +9,7 @@ import {
   analyzeAndTrimSpeechBuffer,
   computeNonOverlappingSchedule
 } from './speechAudioAnalyzer';
+import { RawWordBoundary } from './wordTimingAligner';
 
 export interface SynthesizedClip {
   audioBuffer: AudioBuffer;
@@ -16,9 +17,13 @@ export interface SynthesizedClip {
   durationSeconds: number;
   /** Duración bruta del MP3 original antes de analizar silencios */
   rawDurationSeconds?: number;
+  /** Silencio inicial recortado por analyzeAndTrimSpeechBuffer (segundos) */
+  trimmedLeadingSeconds?: number;
   /** PCM mono ya recortado y con micro-fades sin clicks */
   trimmedPcm?: Float32Array;
   trimmedSampleRate?: number;
+  /** Marcas temporales reales por palabra ya ajustadas al PCM recortado (`WordBoundary` de edge-tts) */
+  wordBoundaries?: RawWordBoundary[];
   /** Indica si se recuperó del caché local (0 créditos de ElevenLabs) */
   fromCache?: boolean;
 }

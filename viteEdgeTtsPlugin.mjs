@@ -218,6 +218,15 @@ export function localEdgeTtsPlugin() {
               });
             }
 
+            if (body.includeWordBoundaries) {
+              return sendJson(res, 200, {
+                ok: true,
+                audioBase64: result.audioBase64,
+                byteLength: result.byteLength || 0,
+                words: Array.isArray(result.words) ? result.words : []
+              });
+            }
+
             const mp3Buffer = Buffer.from(result.audioBase64, 'base64');
             res.statusCode = 200;
             res.setHeader('Content-Type', 'audio/mpeg');

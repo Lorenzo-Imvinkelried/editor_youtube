@@ -26,6 +26,7 @@ import {
   hydrateAllProjectsAudio,
   persistAudioFromUrl
 } from './engine/audioPersistenceStore';
+import { loadChannelLogo } from './engine/channelLogoLoader';
 import {
   installFoleyAutoUnlock,
   loadFoleySfxLibrary,
@@ -123,10 +124,20 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Desbloquear Web Audio en el primer clic/tecla y precargar las muestras de public/sfx/
+  // Desbloquear Web Audio en el primer clic/tecla y precargar muestras de public/sfx/ y logo del canal
   useEffect(() => {
     installFoleyAutoUnlock();
     void loadFoleySfxLibrary();
+    void loadChannelLogo();
+
+    // Si el usuario agrega o reemplaza el logo en public/channel-logo/ y vuelve a la pestaña, recarga al instante
+    const handleWindowFocus = () => {
+      void loadChannelLogo(true);
+    };
+    window.addEventListener('focus', handleWindowFocus);
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+    };
   }, []);
 
   // Reloj determinista a 60 FPS fuera del estado de React (cero re-renders globales durante reproducción)

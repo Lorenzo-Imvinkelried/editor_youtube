@@ -89,17 +89,25 @@ export function extractSceneFoleyEvents(scene: DslScene): FoleySfxEvent[] {
         (curr.y ?? 0) - (prev.y ?? 0)
       );
       if (dist >= 110 || curr.action === 'focusOn') {
+        const isZigzagChapter = curr.transitionStyle === 'chapter-zigzag';
         const isWhip =
-          curr.speedPreset === 'whip' ||
-          curr.easing === 'whipPan' ||
-          (dynamicRhythm && (i % 4 === 0 || dist > 1650));
+          !isZigzagChapter &&
+          (curr.speedPreset === 'whip' ||
+            curr.easing === 'whipPan' ||
+            (dynamicRhythm && (i % 4 === 0 || dist > 1650)));
         const baseDur = Math.max(0.35, curr.duration || 1.1);
-        const travelDur = isWhip ? Math.max(0.35, baseDur * 0.62) : baseDur;
+        const travelDur = isZigzagChapter
+          ? Math.max(2.1, baseDur)
+          : isWhip
+            ? Math.max(0.35, baseDur * 0.62)
+            : baseDur;
         rawEvents.push({
           at: Math.max(0.05, curr.at + 0.03),
           category: 'pencil',
-          gainScale: 0.95,
-          maxDuration: Number(clamp(travelDur, 0.45, 2.2).toFixed(2))
+          gainScale: isZigzagChapter ? 1.04 : 0.95,
+          maxDuration: Number(
+            clamp(travelDur, isZigzagChapter ? 1.9 : 0.45, isZigzagChapter ? 2.55 : 2.2).toFixed(2)
+          )
         });
       }
     }

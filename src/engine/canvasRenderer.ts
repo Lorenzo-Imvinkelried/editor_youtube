@@ -5,18 +5,25 @@
  */
 
 import { DslCanvasNode, DslScene } from '../dsl/dslTypes';
-import { degToRad } from '../shared/math';
+import { clamp, degToRad } from '../shared/math';
 import {
   isSceneLightPaper,
   renderCinematicBackground
 } from './backgroundRenderer';
 import { CameraState } from './cameraEvaluator';
 import {
+  collectEditorialNodeImageSources,
+  drawAerialEditorialLOD,
+  renderEditorialBlockNode
+} from './editorialBlockRenderer';
+import { getNodeActiveShotWindow } from './nodeTimingWindow';
+import {
   isCanvasNarrationCardHidden,
   renderFixedSubtitlesOverlay
 } from './fixedSubtitleRenderer';
 import { renderAnimatedGuidePath } from './guidePathRenderer';
 import { getOrLoadCanvasImage, peekCachedCanvasImage } from './imageCache';
+import { drawImageCoverWithKenBurns, resolveKenBurnsParams } from './kenBurnsHelper';
 import { getNodeLocalExtents } from './nodeBounds';
 import { EvaluatedCanvasNode } from './nodeEvaluator';
 import { renderNodePhotoStackOverlay } from './photoStackRenderer';
@@ -126,14 +133,20 @@ export function renderInfiniteCanvasFrame(
 
     if (
       (!camera.introTourActive || isLandingCluster) &&
-      item.node.type === 'image' &&
+      (item.node.type === 'image' || item.node.type === 'editorial') &&
       Math.abs(item.x - effectiveCamX) < 4200 &&
       Math.abs(item.y - effectiveCamY) < 3200
     ) {
-      getOrLoadCanvasImage(item.node.src, item.node.imageQuery);
-      if (item.node.photoStack) {
-        for (const stacked of item.node.photoStack) {
-          getOrLoadCanvasImage(stacked.src, stacked.imageQuery);
+      if (item.node.type === 'image') {
+        getOrLoadCanvasImage(item.node.src, item.node.imageQuery);
+        if (item.node.photoStack) {
+          for (const stacked of item.node.photoStack) {
+            getOrLoadCanvasImage(stacked.src, stacked.imageQuery);
+          }
+        }
+      } else {
+        for (const ref of collectEditorialNodeImageSources(item.node)) {
+          getOrLoadCanvasImage(ref.src, ref.imageQuery);
         }
       }
     }
@@ -358,6 +371,8 @@ function drawAerialMiniNodeLOD(
     // Cinta kraft superior
     ctx.fillStyle = 'rgba(222, 196, 145, 0.85)';
     ctx.fillRect(-62, -halfH - 12, 124, 24);
+  } else if (node.type === 'editorial') {
+    drawAerialEditorialLOD(ctx, node, isLightPaper, opacity);
   } else if (node.textVariant === 'editorial-paper') {
     // Recorte editorial miniatura sin medir texto línea por línea
     ctx.fillStyle = isLightPaper ? '#fbf6ea' : 'rgba(15, 23, 42, 0.85)';
@@ -402,10 +417,12 @@ function drawSingleCanvasNode(
   if (node.type === 'text') {
     drawRichTextNode(ctx, node, textRevealProgress, isSelected, isLightPaper);
   } else if (node.type === 'image') {
-    drawVintagePrintedPhotograph(ctx, node, isSelected, opacity);
+    drawVintagePrintedPhotograph(ctx, node, isSelected, opacity, scene, timeSeconds);
     if (allowPhotoStack && node.photoStack && node.photoStack.length > 0) {
       renderNodePhotoStackOverlay(ctx, node, scene, timeSeconds, opacity);
     }
+  } else if (node.type === 'editorial') {
+    renderEditorialBlockNode(ctx, node, scene, timeSeconds, isSelected, isLightPaper, opacity);
   } else {
     drawVintagePatentSketchCard(ctx, node, isSelected, opacity);
   }
@@ -422,7 +439,9 @@ function drawVintagePrintedPhotograph(
   ctx: CanvasRenderingContext2D,
   node: DslCanvasNode,
   isSelected: boolean,
-  opacity: number
+  opacity: number,
+  scene: DslScene,
+  timeSeconds: number
 ): void {
   const halfW = node.width / 2;
   const halfH = node.height / 2;
@@ -468,7 +487,14 @@ function drawVintagePrintedPhotograph(
     ctx.rect(photoX, photoY, photoW, photoH);
     ctx.clip();
 
-    drawImageCover(ctx, photoSource, photoX, photoY, photoW, photoH);
+    const win = getNodeActiveShotWindow(node, scene);
+    const kbProgress = clamp((timeSeconds - win.startAt) / win.span, 0, 1);
+    const kbParams = resolveKenBurnsParams(
+      node.id,
+      node.kenBurns,
+      scene.motionChoreography?.photoKenBurns !== false
+    );
+    drawImageCoverWithKenBurns(ctx, photoSource, photoX, photoY, photoW, photoH, kbProgress, kbParams);
 
     // Veladura cálida de archivo histórico + viñeta interna sutil
     ctx.fillStyle = 'rgba(155, 118, 68, 0.09)';

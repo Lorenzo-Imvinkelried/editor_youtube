@@ -44,6 +44,7 @@ export interface RetimedNarrationResult {
 }
 
 const LEAD_IN_SECONDS = 0.35;
+const CHAPTER_ZIGZAG_LEAD_IN_SECONDS = 2.05;
 const MIN_PAUSE_SECONDS = 0.25;
 const BOUNDARY_TOLERANCE = 0.015;
 
@@ -186,6 +187,12 @@ export function retimeSceneToSpokenDurations(
   const windows: RetimedSceneWindow[] = [];
   const audioStartOffsets: number[] = [];
 
+  const sortedOrigCam = [...cloned.cameraTrack].sort((a, b) => a.at - b.at);
+  const isChapterZigzagStart = (atSec: number): boolean =>
+    sortedOrigCam.some(
+      (kf) => kf.transitionStyle === 'chapter-zigzag' && Math.abs(kf.at - atSec) <= 0.12
+    );
+
   let cursor = round2(Math.max(0, narratedSegments[0].startAt));
   let prevOldEnd = narratedSegments[0].startAt;
 
@@ -198,10 +205,13 @@ export function retimeSceneToSpokenDurations(
     const voiceDur = Math.max(0.4, spokenDurations[i] ?? 2.5);
     const oldSpan = Math.max(0.5, seg.endAt - seg.startAt);
     const newStart = round2(cursor);
+    const isChapterGap = i > 0 && isChapterZigzagStart(seg.startAt);
     const segLeadIn =
       i === 0 && typeof cloned.fixedSubtitles?.introLeadInSeconds === 'number'
         ? Math.max(0.1, cloned.fixedSubtitles.introLeadInSeconds)
-        : LEAD_IN_SECONDS;
+        : isChapterGap
+          ? CHAPTER_ZIGZAG_LEAD_IN_SECONDS
+          : LEAD_IN_SECONDS;
     const audioStart = round2(newStart + segLeadIn);
     const audioEnd = round3(audioStart + voiceDur);
 
@@ -248,7 +258,9 @@ export function retimeSceneToSpokenDurations(
       if (oldT >= w.oldStart - lowerTol && oldT < w.oldEnd - BOUNDARY_TOLERANCE) {
         const localOffset = Math.max(0, oldT - w.oldStart);
         const ratio = (w.newEnd - w.newStart) / Math.max(0.2, w.oldEnd - w.oldStart);
-        const mappedOffset = localOffset <= 0.8 ? localOffset : localOffset * ratio;
+        // En separaciones de capítulo (`chapter-zigzag`), preservar el retardo de llegada (~2.2s) sin comprimirlo
+        const fixedLeadThreshold = isChapterZigzagStart(w.oldStart) ? 2.4 : 0.8;
+        const mappedOffset = localOffset <= fixedLeadThreshold ? localOffset : localOffset * ratio;
         return round2(Math.min(w.newEnd - 0.1, w.newStart + mappedOffset));
       }
       const nextW = windows[idx + 1];
@@ -277,7 +289,9 @@ export function retimeSceneToSpokenDurations(
   cloned.cameraTrack = mappedCamera.map((kf, idx) => {
     const nextAt = idx + 1 < mappedCamera.length ? mappedCamera[idx + 1].at : newTotalDuration;
     const slot = Math.max(0.5, nextAt - kf.at);
-    const safeDuration = round2(Math.min(kf.duration, Math.max(0.35, slot * 0.45)));
+    const maxFraction = kf.transitionStyle === 'chapter-zigzag' ? 0.55 : 0.45;
+    const minDur = kf.transitionStyle === 'chapter-zigzag' ? Math.min(2.25, slot * 0.5) : 0.35;
+    const safeDuration = round2(Math.min(kf.duration, Math.max(minDur, slot * maxFraction)));
     return {
       ...kf,
       duration: safeDuration

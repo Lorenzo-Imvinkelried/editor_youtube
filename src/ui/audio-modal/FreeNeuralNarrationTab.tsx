@@ -16,7 +16,7 @@ import {
   Sparkles,
   Volume2
 } from 'lucide-react';
-import { DslAudioTrack, DslScene } from '../../dsl/dslTypes';
+import { DslAudioTrack, DslScene, DslSegmentWordTimings } from '../../dsl/dslTypes';
 import { persistAudioFromUrl } from '../../engine/audioPersistenceStore';
 import { countCachedSegmentsForConfig } from '../../engine/elevenLabsClipCache';
 import {
@@ -32,6 +32,7 @@ import {
   buildPreservedExistingAudioSlices,
   extractSceneNarrationSegments,
   retimeSceneToSpokenDurations,
+  RetimedSceneWindow,
   SceneNarrationSegment
 } from '../../engine/narrationExtractor';
 import { formatTextForNaturalSpanishTts } from '../../engine/ttsPronunciationFormatter';
@@ -42,6 +43,7 @@ import {
   MasterWavMergeOptions,
   SynthesizedClip
 } from '../../engine/narrationWavAssembler';
+import { buildSceneWordTimingsFromClips } from '../../engine/wordTimingAligner';
 import { NarrationNodePicker } from './NarrationNodePicker';
 
 interface FreeNeuralNarrationTabProps {
@@ -70,6 +72,7 @@ interface AssemblyAuditSummary {
   fromCacheCount: number;
   totalClips: number;
   usedAutoSync: boolean;
+  wordSyncedSegments: number;
 }
 
 function computeDefaultSelectedNodeIndices(segments: SceneNarrationSegment[]): Set<number> {
@@ -125,6 +128,9 @@ export const FreeNeuralNarrationTab: React.FC<FreeNeuralNarrationTabProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [generatedWavUrl, setGeneratedWavUrl] = useState<string | null>(null);
   const [pendingScene, setPendingScene] = useState<DslScene | undefined>(undefined);
+  const [pendingWordTimings, setPendingWordTimings] = useState<DslSegmentWordTimings[] | undefined>(
+    undefined
+  );
   const [auditSummary, setAuditSummary] = useState<AssemblyAuditSummary | null>(null);
   const [savedDiskPath, setSavedDiskPath] = useState<string | null>(null);
 
@@ -201,6 +207,7 @@ export const FreeNeuralNarrationTab: React.FC<FreeNeuralNarrationTabProps> = ({
     const minGap = Math.max(0.25, gapPauseSec);
     let assembled: MasterWavAssemblyResult;
     let nextScene: DslScene | undefined;
+    let retimedWindows: RetimedSceneWindow[] | undefined;
 
     if (useAutoSync) {
       const spokenDurations = clips.map((c) => c.durationSeconds);
@@ -210,6 +217,7 @@ export const FreeNeuralNarrationTab: React.FC<FreeNeuralNarrationTabProps> = ({
         spokenDurations,
         gapPauseSec
       );
+      retimedWindows = retimed.retimedWindows;
       const lastWindow = retimed.retimedWindows[retimed.retimedWindows.length - 1];
       const shiftExisting = lastWindow ? lastWindow.newEnd : 0;
 
@@ -259,8 +267,17 @@ export const FreeNeuralNarrationTab: React.FC<FreeNeuralNarrationTabProps> = ({
       nextScene = undefined;
     }
 
+    const mergedWordTimings = buildSceneWordTimingsFromClips(
+      segments,
+      clips,
+      assembled.actualStartOffsets,
+      mode !== 'standalone' ? scene.audioTrack?.wordTimings : undefined,
+      retimedWindows
+    );
+
     setGeneratedWavUrl(assembled.wavUrl);
     setPendingScene(nextScene);
+    setPendingWordTimings(mergedWordTimings.length > 0 ? mergedWordTimings : undefined);
     setAuditSummary({
       overlapCount: assembled.overlapCount,
       pushedClipsCount: assembled.pushedClipsCount,
@@ -268,9 +285,14 @@ export const FreeNeuralNarrationTab: React.FC<FreeNeuralNarrationTabProps> = ({
       totalDurationSeconds: assembled.totalDurationSeconds,
       fromCacheCount,
       totalClips: clips.length,
-      usedAutoSync: useAutoSync
+      usedAutoSync: useAutoSync,
+      wordSyncedSegments: mergedWordTimings.length
     });
-    setStatusText(`¡${clips.length} escenas narradas gratis y sincronizadas sin solapamientos!`);
+    setStatusText(
+      mergedWordTimings.length > 0
+        ? `¡${clips.length} escenas narradas gratis con sincronía exacta por palabra (WordBoundary)!`
+        : `¡${clips.length} escenas narradas gratis y sincronizadas sin solapamientos!`
+    );
 
     const shouldAutoPersistMaster =
       scope === 'full-video' || !hasExistingVoice || mode !== 'standalone';
@@ -316,6 +338,7 @@ export const FreeNeuralNarrationTab: React.FC<FreeNeuralNarrationTabProps> = ({
         lastRunRef.current = null;
         setGeneratedWavUrl(assembled.wavUrl);
         setPendingScene(undefined);
+        setPendingWordTimings(undefined);
         void persistAudioFromUrl(projectId, 'voice', assembled.wavUrl, 'Voz IA Gratis (Guión)').then(
           (outcome) => {
             if (outcome.savedToDisk && outcome.diskPath) setSavedDiskPath(outcome.diskPath);
@@ -328,7 +351,8 @@ export const FreeNeuralNarrationTab: React.FC<FreeNeuralNarrationTabProps> = ({
           totalDurationSeconds: assembled.totalDurationSeconds,
           fromCacheCount: clip.fromCache ? 1 : 0,
           totalClips: 1,
-          usedAutoSync: false
+          usedAutoSync: false,
+          wordSyncedSegments: 0
         });
         setStatusText(`¡Locución gratuita lista! (${clip.durationSeconds.toFixed(1)}s)`);
       } else {
@@ -398,7 +422,8 @@ export const FreeNeuralNarrationTab: React.FC<FreeNeuralNarrationTabProps> = ({
       {
         src: generatedWavUrl,
         name: `Voz IA Gratis (${voiceObj ? voiceObj.name : voiceId})`,
-        volume: 0.95
+        volume: 0.95,
+        wordTimings: pendingWordTimings
       },
       pendingScene
     );
@@ -614,6 +639,11 @@ export const FreeNeuralNarrationTab: React.FC<FreeNeuralNarrationTabProps> = ({
               <span>Duración: {formatMinutesSeconds(auditSummary.totalDurationSeconds)}</span>
               {auditSummary.fromCacheCount > 0 && (
                 <span>⚡ {auditSummary.fromCacheCount}/{auditSummary.totalClips} desde caché</span>
+              )}
+              {auditSummary.wordSyncedSegments > 0 && (
+                <span style={{ color: '#facc15', fontWeight: 600 }}>
+                  🎯 Sincronía por palabra ({auditSummary.wordSyncedSegments} escenas)
+                </span>
               )}
               {savedDiskPath && (
                 <span style={{ color: '#7dd3fc' }}>

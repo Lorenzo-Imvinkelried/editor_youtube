@@ -4,10 +4,17 @@
  * español y multilingües HD, caché doble (IndexedDB + disco) y análisis PCM anti-solapamiento.
  */
 
-import { getCachedTtsClipBytes, saveCachedTtsClipBytes } from './elevenLabsClipCache';
+import {
+  getCachedTtsClipWithWords,
+  saveCachedTtsClipWithWords
+} from './elevenLabsClipCache';
 import { SynthesizedClip } from './narrationWavAssembler';
 import { analyzeAndTrimSpeechBuffer } from './speechAudioAnalyzer';
 import { formatTextForNaturalSpanishTts } from './ttsPronunciationFormatter';
+import {
+  adjustWordBoundariesForLeadingTrim,
+  RawWordBoundary
+} from './wordTimingAligner';
 
 export interface FreeNeuralVoiceOption {
   id: string;
@@ -214,10 +221,19 @@ export async function generateFreeNeuralSampleUrl(
   return URL.createObjectURL(blob);
 }
 
+function decodeBase64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
 /**
- * Sintetiza una escena con `edge-tts` (o la recupera al instante desde el caché local en
- * IndexedDB / disco físico), analiza su forma de onda PCM real para medir la duración
- * hablada exacta y devuelve el clip listo para ensamblar sin solapamientos.
+ * Sintetiza una escena con `edge-tts` incluyendo eventos `WordBoundary` al milisegundo real
+ * (o la recupera al instante desde el caché local IndexedDB / disco físico), analiza su PCM
+ * real y devuelve el clip listo para ensamblar sin solapamientos y con sincronía por palabra.
  */
 export async function synthesizeFreeNeuralSegment(
   text: string,
@@ -231,17 +247,19 @@ export async function synthesizeFreeNeuralSegment(
   const spokenText = formatTextForNaturalSpanishTts(text);
 
   // 1. Revisar caché local (IndexedDB + disco físico) primero
-  const cachedBytes = await getCachedTtsClipBytes(cleanVoice, modelTag, spokenText, projectId);
-  if (cachedBytes) {
+  const cached = await getCachedTtsClipWithWords(cleanVoice, modelTag, spokenText, projectId);
+  if (cached && cached.wordBoundaries && cached.wordBoundaries.length > 0) {
     try {
-      const decoded = await decodeCtx.decodeAudioData(cachedBytes);
+      const decoded = await decodeCtx.decodeAudioData(cached.bytes);
       const analyzed = analyzeAndTrimSpeechBuffer(decoded);
       return {
         audioBuffer: decoded,
         durationSeconds: analyzed.spokenDurationSeconds,
         rawDurationSeconds: decoded.duration,
+        trimmedLeadingSeconds: analyzed.trimmedLeadingSeconds,
         trimmedPcm: analyzed.pcm,
         trimmedSampleRate: analyzed.sampleRate,
+        wordBoundaries: cached.wordBoundaries,
         fromCache: true
       };
     } catch {
@@ -249,47 +267,103 @@ export async function synthesizeFreeNeuralSegment(
     }
   }
 
-  const response = await fetch('/__local-tts/synthesize', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      text: spokenText,
-      voice: cleanVoice,
-      rate: config.rate,
-      pitch: config.pitch
-    }),
-    signal: abortSignal
-  });
+  let mp3Bytes: ArrayBuffer;
+  let rawWordEvents: Array<{ text: string; startMs: number; durationMs: number }> = [];
 
-  if (!response.ok) {
-    let detail = '';
-    try {
-      const errJson = (await response.json()) as { error?: string };
-      detail = errJson?.error || '';
-    } catch {
-      // Ignorar si no es JSON
+  try {
+    const response = await fetch('/__local-tts/synthesize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: spokenText,
+        voice: cleanVoice,
+        rate: config.rate,
+        pitch: config.pitch,
+        includeWordBoundaries: true
+      }),
+      signal: abortSignal
+    });
+
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const errJson = (await response.json()) as { error?: string };
+        detail = errJson?.error || '';
+      } catch {
+        // Ignorar si no es JSON
+      }
+      throw new Error(detail || `Error al generar voz neuronal gratuita (${response.status}).`);
     }
-    throw new Error(detail || `Error al generar voz neuronal gratuita (${response.status}).`);
+
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('json')) {
+      const payload = (await response.json()) as {
+        ok?: boolean;
+        audioBase64?: string;
+        words?: Array<{ text: string; startMs: number; durationMs: number }>;
+        error?: string;
+      };
+      if (!payload.ok || !payload.audioBase64) {
+        throw new Error(payload.error || 'El motor de voz gratuito devolvió una respuesta vacía.');
+      }
+      mp3Bytes = decodeBase64ToArrayBuffer(payload.audioBase64);
+      rawWordEvents = Array.isArray(payload.words) ? payload.words : [];
+    } else {
+      mp3Bytes = await response.arrayBuffer();
+    }
+  } catch (err) {
+    // Si falló la red/worker pero teníamos MP3 previo sin WordBoundary en caché, degradar con gracia
+    if (cached && cached.bytes.byteLength > 0 && !abortSignal?.aborted) {
+      const decoded = await decodeCtx.decodeAudioData(cached.bytes);
+      const analyzed = analyzeAndTrimSpeechBuffer(decoded);
+      return {
+        audioBuffer: decoded,
+        durationSeconds: analyzed.spokenDurationSeconds,
+        rawDurationSeconds: decoded.duration,
+        trimmedLeadingSeconds: analyzed.trimmedLeadingSeconds,
+        trimmedPcm: analyzed.pcm,
+        trimmedSampleRate: analyzed.sampleRate,
+        fromCache: true
+      };
+    }
+    throw err;
   }
 
-  const mp3Bytes = await response.arrayBuffer();
   if (mp3Bytes.byteLength === 0) {
     throw new Error('El motor de voz gratuito devolvió un audio vacío.');
   }
 
   // Clonar antes de decodeAudioData porque Web Audio desconecta el ArrayBuffer original
   const bytesForCache = mp3Bytes.slice(0);
-  await saveCachedTtsClipBytes(cleanVoice, modelTag, spokenText, bytesForCache, projectId);
-
   const decoded = await decodeCtx.decodeAudioData(mp3Bytes);
   const analyzed = analyzeAndTrimSpeechBuffer(decoded);
+
+  const adjustedWords: RawWordBoundary[] =
+    rawWordEvents.length > 0
+      ? adjustWordBoundariesForLeadingTrim(
+          rawWordEvents,
+          analyzed.trimmedLeadingSeconds,
+          analyzed.spokenDurationSeconds
+        )
+      : [];
+
+  await saveCachedTtsClipWithWords(
+    cleanVoice,
+    modelTag,
+    spokenText,
+    bytesForCache,
+    adjustedWords.length > 0 ? adjustedWords : undefined,
+    projectId
+  );
 
   return {
     audioBuffer: decoded,
     durationSeconds: analyzed.spokenDurationSeconds,
     rawDurationSeconds: decoded.duration,
+    trimmedLeadingSeconds: analyzed.trimmedLeadingSeconds,
     trimmedPcm: analyzed.pcm,
     trimmedSampleRate: analyzed.sampleRate,
+    wordBoundaries: adjustedWords.length > 0 ? adjustedWords : undefined,
     fromCache: false
   };
 }

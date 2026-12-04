@@ -30,10 +30,10 @@ export function getNodeLocalExtents(
   const halfW = node.width / 2;
   const halfH = node.height / 2;
 
-  if (node.type === 'image') {
+  if (node.type === 'image' || node.type === 'editorial') {
     // Contempla sombra derecha/abajo (+9, +12) y cinta kraft superior (-14)
     return {
-      left: -halfW - 3,
+      left: -halfW - 4,
       right: halfW + 10,
       top: -halfH - 14,
       bottom: halfH + 13

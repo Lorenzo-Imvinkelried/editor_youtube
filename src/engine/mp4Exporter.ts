@@ -13,6 +13,7 @@ import {
 import { DslScene } from '../dsl/dslTypes';
 import { resolveSceneLayout } from '../dsl/layoutResolver';
 import { renderInfiniteCanvasFrame } from './canvasRenderer';
+import { loadChannelLogo } from './channelLogoLoader';
 import { evaluateSceneFrameAtTime } from './frameEvaluator';
 import { preloadAllSceneImages } from './imageCache';
 import {
@@ -259,7 +260,10 @@ async function exportDeterministicWebCodecsMp4(
   try {
     throwIfAborted(abortSignal);
 
-    // 0. Precargar el 100% de las fotografías reales (incluidas pilas photoStack) antes del cuadro 0
+    // 0. Precargar el logo del canal (si aplica) y el 100% de las fotografías reales antes del cuadro 0
+    if (scene.nodes.some((n) => n.showChannelLogo)) {
+      await loadChannelLogo(true);
+    }
     const allImageSources = collectAllSceneImageSources(scene);
     if (allImageSources.length > 0) {
       onProgress({

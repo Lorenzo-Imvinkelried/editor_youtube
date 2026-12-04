@@ -3,12 +3,44 @@
  * Informa errores claros en español si la IA o el usuario introduce sintaxis inválida.
  */
 
-import { DslScene } from './dslTypes';
+import { DslCanvasNode, DslScene } from './dslTypes';
 
 export interface DslValidationResult {
   valid: boolean;
   scene?: DslScene;
   error?: string;
+}
+
+function validateEditorialNode(node: DslCanvasNode): string | null {
+  if (node.type !== 'editorial') return null;
+  const cfg = node.editorial;
+  if (!cfg || typeof cfg !== 'object') {
+    return `El nodo editorial "${node.id}" requiere el objeto "editorial" con su variante.`;
+  }
+  switch (cfg.variant) {
+    case 'stat-callout':
+      if (typeof cfg.value !== 'number' || !Number.isFinite(cfg.value)) {
+        return `El nodo stat-callout "${node.id}" requiere un número finito en "editorial.value".`;
+      }
+      return null;
+    case 'versus-split':
+      if (!cfg.left || !cfg.right) {
+        return `El nodo versus-split "${node.id}" requiere "editorial.left" y "editorial.right".`;
+      }
+      return null;
+    case 'checklist-card':
+      if (!Array.isArray(cfg.items) || cfg.items.length === 0) {
+        return `El nodo checklist-card "${node.id}" requiere al menos un elemento en "editorial.items".`;
+      }
+      return null;
+    case 'editorial-chart':
+      if (!Array.isArray(cfg.series) || cfg.series.length === 0) {
+        return `El nodo editorial-chart "${node.id}" requiere al menos una serie en "editorial.series".`;
+      }
+      return null;
+    default:
+      return `Variante editorial no soportada en el nodo "${node.id}".`;
+  }
 }
 
 export function validateAndParseDsl(rawJson: string): DslValidationResult {
@@ -26,6 +58,13 @@ export function validateAndParseDsl(rawJson: string): DslValidationResult {
     }
     if (!Array.isArray(parsed.cameraTrack)) {
       return { valid: false, error: 'El DSL requiere un arreglo "cameraTrack" para la cámara virtual.' };
+    }
+
+    for (const node of parsed.nodes) {
+      const editorialError = validateEditorialNode(node);
+      if (editorialError) {
+        return { valid: false, error: editorialError };
+      }
     }
 
     const duration = typeof parsed.duration === 'number' && parsed.duration > 0 ? parsed.duration : 10;

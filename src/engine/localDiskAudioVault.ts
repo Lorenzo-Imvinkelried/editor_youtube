@@ -170,3 +170,42 @@ export async function checkClipsPresentOnLocalDisk(
     return null;
   }
 }
+
+export async function saveClipWordsToLocalDisk<T>(
+  projectId: string,
+  clipHash: string,
+  words: T[]
+): Promise<boolean> {
+  if (!projectId || !clipHash || !Array.isArray(words) || words.length === 0) return false;
+  try {
+    const params = new URLSearchParams({ projectId, clipHash });
+    const res = await fetch(`/__local-audio/clip-words?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ words })
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadClipWordsFromLocalDisk<T>(
+  projectId: string,
+  clipHash: string
+): Promise<T[] | null> {
+  if (!projectId || !clipHash) return null;
+  try {
+    const params = new URLSearchParams({ projectId, clipHash });
+    const res = await fetch(`/__local-audio/clip-words?${params.toString()}`, {
+      cache: 'no-store'
+    });
+    if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('json')) return null;
+    const data = (await res.json()) as { ok?: boolean; words?: T[] };
+    return data?.ok && Array.isArray(data.words) && data.words.length > 0 ? data.words : null;
+  } catch {
+    return null;
+  }
+}

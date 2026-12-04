@@ -24,3 +24,7 @@ projects/*
 *.ogg
 projects/*/exports/
 projects/*/assets/audio/
+
+# Logo privado del canal (se carga automáticamente en local desde public/channel-logo/)
+public/channel-logo/*
+!public/channel-logo/README.txt

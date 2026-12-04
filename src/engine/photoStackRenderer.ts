@@ -4,11 +4,22 @@
  * finito y sombra suave), evitando pantallas congeladas en tomas largas sin generar solapamientos.
  */
 
-import { DslCanvasNode, DslPhotoStackItem, DslScene } from '../dsl/dslTypes';
+import {
+  DslCanvasNode,
+  DslPhotoStackItem,
+  DslScene,
+  DslSegmentWordTimings
+} from '../dsl/dslTypes';
 import { clamp, degToRad, lerp } from '../shared/math';
 import { evaluateEasing } from './easings';
+import { collectEditorialNodeImageSources } from './editorialBlockRenderer';
 import { getOrLoadCanvasImage, ImageSourceRef } from './imageCache';
 import { getIntroTourWindow } from './introTourEvaluator';
+import { drawImageCoverWithKenBurns, resolveKenBurnsParams } from './kenBurnsHelper';
+import {
+  estimateTriggerWordRatioInText,
+  findWordTriggerTimeInScene
+} from './wordTimingEvaluator';
 
 export interface ScheduledPhotoStackDrop {
   item: DslPhotoStackItem;
@@ -35,6 +46,10 @@ const DEFAULT_STACK_OFFSETS: Array<[number, number]> = [
 export function collectAllSceneImageSources(scene: DslScene): ImageSourceRef[] {
   const sources: ImageSourceRef[] = [];
   for (const node of scene.nodes) {
+    if (node.type === 'editorial') {
+      sources.push(...collectEditorialNodeImageSources(node));
+      continue;
+    }
     if (node.type !== 'image') continue;
     if (node.src || node.imageQuery) {
       sources.push({ src: node.src, imageQuery: node.imageQuery });
@@ -54,20 +69,24 @@ interface CachedPhotoStackSceneIndex {
   timelineLength: number;
   cameraLength: number;
   duration: number;
+  wordTimingsRef: DslSegmentWordTimings[] | undefined;
   sortedCam: DslScene['cameraTrack'];
   firstEnterByNodeId: Map<string, number>;
+  nodeById: Map<string, DslCanvasNode>;
   timingsByNode: WeakMap<DslCanvasNode, ScheduledPhotoStackDrop[]>;
 }
 
 const photoStackSceneCache = new WeakMap<DslScene, CachedPhotoStackSceneIndex>();
 
 function getPhotoStackSceneIndex(scene: DslScene): CachedPhotoStackSceneIndex {
+  const wordTimingsRef = scene.audioTrack?.wordTimings;
   const cached = photoStackSceneCache.get(scene);
   if (
     cached &&
     cached.timelineLength === scene.timeline.length &&
     cached.cameraLength === scene.cameraTrack.length &&
-    cached.duration === scene.duration
+    cached.duration === scene.duration &&
+    cached.wordTimingsRef === wordTimingsRef
   ) {
     return cached;
   }
@@ -81,13 +100,16 @@ function getPhotoStackSceneIndex(scene: DslScene): CachedPhotoStackSceneIndex {
     }
   }
 
+  const nodeById = new Map<string, DslCanvasNode>(scene.nodes.map((n) => [n.id, n]));
   const sortedCam = [...scene.cameraTrack].sort((a, b) => a.at - b.at);
   const index: CachedPhotoStackSceneIndex = {
     timelineLength: scene.timeline.length,
     cameraLength: scene.cameraTrack.length,
     duration: scene.duration,
+    wordTimingsRef,
     sortedCam,
     firstEnterByNodeId,
+    nodeById,
     timingsByNode: new WeakMap()
   };
   photoStackSceneCache.set(scene, index);
@@ -136,15 +158,59 @@ export function computePhotoStackDropTimings(
     shotStart = tourWin.endAt;
   }
 
-  const shotSpan = Math.max(3.0, shotEnd - shotStart);
+  // En tomas con pausa de entrada (ej. `chapter-zigzag`), anclar el reparto desde que entra el nodo real
+  const effectiveStart =
+    firstEnterAt !== null && firstEnterAt > shotStart + 0.35
+      ? Math.min(shotEnd - 1.5, firstEnterAt)
+      : shotStart;
+  const activeSpan = Math.max(2.6, shotEnd - effectiveStart);
+
+  // Resolver el nodo narrativo compañero (ej. `c2-b6-visual` -> `c2-b6-subtitulo`) para `triggerWord`
+  const companionSubId = node.id.endsWith('-visual')
+    ? `${node.id.slice(0, -'-visual'.length)}-subtitulo`
+    : undefined;
+  const companionSubNode = companionSubId ? sceneIndex.nodeById.get(companionSubId) : undefined;
+  const minDropAt = effectiveStart + 0.45;
+  const maxDropAt = Math.max(minDropAt + 0.4, shotEnd - 0.45);
+  let lastDropAt = effectiveStart;
 
   const drops = stack.map((item, idx) => {
-    const autoDelay = ((idx + 1) / (stack.length + 1)) * Math.max(2.6, shotSpan - 0.7);
-    const delay =
-      typeof item.delay === 'number' && Number.isFinite(item.delay)
-        ? clamp(item.delay, 0.9, Math.max(1.2, shotSpan - 0.6))
-        : autoDelay;
-    const dropAt = Number((shotStart + delay).toFixed(2));
+    let resolvedDropAt: number | null = null;
+
+    // 1. Prioridad máxima: palabra exacta hablada en `WordBoundary` (`triggerWord`)
+    if (item.triggerWord && item.triggerWord.trim()) {
+      const exactWordTime = findWordTriggerTimeInScene(scene, companionSubId, item.triggerWord);
+      if (exactWordTime !== null) {
+        resolvedDropAt = clamp(exactWordTime, minDropAt, maxDropAt);
+      } else {
+        // Respaldo inteligente antes de sintetizar voz: estimar por posición en el texto narrado
+        const textRatio = estimateTriggerWordRatioInText(companionSubNode?.text, item.triggerWord);
+        if (textRatio !== null) {
+          resolvedDropAt = clamp(
+            effectiveStart + textRatio * Math.max(2.2, activeSpan - 0.5),
+            minDropAt,
+            maxDropAt
+          );
+        }
+      }
+    }
+
+    // 2. Si no hubo `triggerWord`, respetar `delay` manual o reparto proporcional automático
+    if (resolvedDropAt === null) {
+      const autoDelay = ((idx + 1) / (stack.length + 1)) * Math.max(2.2, activeSpan - 0.5);
+      const delay =
+        typeof item.delay === 'number' && Number.isFinite(item.delay)
+          ? clamp(item.delay, 0.9, Math.max(1.2, activeSpan - 0.55))
+          : autoDelay;
+      resolvedDropAt = effectiveStart + delay;
+    }
+
+    // Evitar colisiones simultáneas si dos triggerWords aparecen muy pegados
+    if (idx > 0 && resolvedDropAt < lastDropAt + 0.65) {
+      resolvedDropAt = Math.min(maxDropAt, lastDropAt + 0.65);
+    }
+    const dropAt = Number(resolvedDropAt.toFixed(2));
+    lastDropAt = dropAt;
     const [defOx, defOy] = DEFAULT_STACK_OFFSETS[idx % DEFAULT_STACK_OFFSETS.length];
 
     return {
@@ -229,11 +295,29 @@ export function renderNodePhotoStackOverlay(
         : cached?.aerialThumb ?? null;
 
     if (source) {
+      const kbParams = resolveKenBurnsParams(
+        `${node.id}-stack-${drop.index}`,
+        node.kenBurns,
+        scene.motionChoreography?.photoKenBurns !== false
+      );
+      const nextDrop = scheduled[drop.index + 1];
+      const kbSpan = nextDrop ? Math.max(2.2, nextDrop.dropAt - drop.dropAt) : 3.8;
+      const kbProgress = clamp((timeSeconds - drop.dropAt) / kbSpan, 0, 1);
+
       ctx.save();
       ctx.beginPath();
       ctx.rect(photoX, photoY, photoW, photoH);
       ctx.clip();
-      drawStackCoverImage(ctx, source, photoX, photoY, photoW, photoH);
+      drawImageCoverWithKenBurns(
+        ctx,
+        source,
+        photoX,
+        photoY,
+        photoW,
+        photoH,
+        kbProgress,
+        kbParams
+      );
       ctx.fillStyle = 'rgba(155, 118, 68, 0.07)';
       ctx.fillRect(photoX, photoY, photoW, photoH);
       ctx.strokeStyle = 'rgba(45, 32, 18, 0.22)';
@@ -252,33 +336,4 @@ export function renderNodePhotoStackOverlay(
 
     ctx.restore();
   }
-}
-
-function drawStackCoverImage(
-  ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement | HTMLCanvasElement,
-  x: number,
-  y: number,
-  w: number,
-  h: number
-): void {
-  const iw = (img instanceof HTMLImageElement ? img.naturalWidth : img.width) || img.width || w;
-  const ih = (img instanceof HTMLImageElement ? img.naturalHeight : img.height) || img.height || h;
-  const imgRatio = iw / Math.max(1, ih);
-  const boxRatio = w / Math.max(1, h);
-
-  let sx = 0;
-  let sy = 0;
-  let sw = iw;
-  let sh = ih;
-
-  if (imgRatio > boxRatio) {
-    sw = ih * boxRatio;
-    sx = (iw - sw) * 0.5;
-  } else {
-    sh = iw / boxRatio;
-    sy = (ih - sh) * 0.2;
-  }
-
-  ctx.drawImage(img, sx, sy, sw, sh, x, y, w, h);
 }

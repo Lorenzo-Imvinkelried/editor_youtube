@@ -6,6 +6,7 @@
 
 import { DslCanvasNode } from '../dsl/dslTypes';
 import { clamp } from '../shared/math';
+import { getLoadedChannelLogo } from './channelLogoLoader';
 import { alignedLeft, LaidOutLine, layoutTextNode, TextAlignMode, TextNodeLayout } from './textLayout';
 
 type Painter = (text: string, x: number, y: number) => void;
@@ -29,7 +30,7 @@ export function drawRichTextNode(
 
   switch (layout.variant) {
     case 'clean-subtitle':
-      drawTitleWithSubtitle(ctx, layout, budget, mainInk, accentInk, isLightPaper, fill);
+      drawTitleWithSubtitle(ctx, node, layout, budget, mainInk, accentInk, isLightPaper, fill);
       break;
     case 'vintage-stamp':
       drawStamp(ctx, layout, budget, accentInk, fill);
@@ -88,6 +89,7 @@ function paintLines(
 
 function drawTitleWithSubtitle(
   ctx: CanvasRenderingContext2D,
+  node: DslCanvasNode,
   layout: TextNodeLayout,
   budget: number,
   mainInk: string,
@@ -95,16 +97,22 @@ function drawTitleWithSubtitle(
   isLightPaper: boolean,
   fill: Painter
 ): void {
+  const offsetX = layout.textOffsetX ?? 0;
+
+  if (layout.channelLogo) {
+    drawCircularChannelLogo(ctx, layout.channelLogo, node.channelLogoSrc, isLightPaper);
+  }
+
   ctx.font = layout.mainFont;
   if (isLightPaper) {
     ctx.fillStyle = 'rgba(255, 252, 245, 0.85)';
-    paintLines(layout.lines, layout.align, budget, fill, 1.5, 1.5);
+    paintLines(layout.lines, layout.align, budget, fill, offsetX + 1.5, 1.5);
   }
   ctx.fillStyle = mainInk;
-  paintLines(layout.lines, layout.align, budget, fill);
+  paintLines(layout.lines, layout.align, budget, fill, offsetX, 0);
 
   if (layout.divider) {
-    const x = alignedLeft(layout.align, layout.divider.width);
+    const x = alignedLeft(layout.align, layout.divider.width) + offsetX;
     ctx.save();
     ctx.strokeStyle = accentInk;
     ctx.globalAlpha *= 0.55;
@@ -119,8 +127,84 @@ function drawTitleWithSubtitle(
   if (layout.subLines.length > 0) {
     ctx.font = layout.subFont;
     ctx.fillStyle = accentInk;
-    paintLines(layout.subLines, layout.align, Infinity, fill);
+    paintLines(layout.subLines, layout.align, Infinity, fill, offsetX, 0);
   }
+}
+
+/**
+ * Dibuja el logo circular del canal optimizado (mipmap 320×320 sin deformar).
+ * - Si es un sello/emblema con transparencia (o papel auto-removido), se integra directo sobre el
+ *   papel vintage sin doble círculo, y usa medallón crema suave solo sobre fondos oscuros.
+ * - Si es una foto/avatar opaco a sangre completa, aplica recorte circular estricto + aro editorial.
+ */
+function drawCircularChannelLogo(
+  ctx: CanvasRenderingContext2D,
+  badge: { cx: number; cy: number; radius: number },
+  customSrc: string | undefined,
+  isLightPaper: boolean
+): void {
+  const logo = getLoadedChannelLogo(customSrc);
+  if (!logo || logo.width <= 0 || logo.height <= 0) {
+    return;
+  }
+
+  const { cx, cy, radius } = badge;
+  const minSide = Math.min(logo.width, logo.height);
+  const sx = (logo.width - minSide) * 0.5;
+  const sy = (logo.height - minSide) * 0.5;
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  if (logo.isTransparentEmblem) {
+    if (!isLightPaper) {
+      // Sobre fondos oscuros, medallón crema suave para conservar 100% la legibilidad de tintas oscuras
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+      ctx.beginPath();
+      ctx.arc(cx + 2, cy + 3.5, radius + 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fcf8ef';
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius + 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Recorte circular limpio sin doble borde exterior (respeta el propio círculo del logo)
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius + 2, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.drawImage(logo.source, sx, sy, minSide, minSide, cx - radius, cy - radius, radius * 2, radius * 2);
+    ctx.restore();
+    return;
+  }
+
+  // Foto/avatar opaco completo: medallón circular editorial clásico
+  ctx.fillStyle = isLightPaper ? 'rgba(36, 24, 12, 0.20)' : 'rgba(0, 0, 0, 0.42)';
+  ctx.beginPath();
+  ctx.arc(cx + 2.5, cy + 4, radius + 3.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = isLightPaper ? '#fcf8ef' : '#1e293b';
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius + 3, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.drawImage(logo.source, sx, sy, minSide, minSide, cx - radius, cy - radius, radius * 2, radius * 2);
+  ctx.restore();
+
+  ctx.strokeStyle = isLightPaper ? 'rgba(130, 108, 76, 0.55)' : 'rgba(226, 232, 240, 0.45)';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius + 2.2, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.restore();
 }
 
 function drawStamp(

@@ -254,36 +254,62 @@ export function evaluateCameraAtTime(
     const targetRotation =
       typeof keyframe.rotation === 'number' ? keyframe.rotation : prevRot;
 
+    const isZigzagChapter = keyframe.transitionStyle === 'chapter-zigzag';
     const dist = Math.hypot(resolved.x - prevX, resolved.y - prevY);
-    const speedPreset = resolveShotSpeedPreset(keyframe, i, dist, choreo);
-    const effectiveEasing = resolveShotEasing(keyframe, speedPreset);
+    const speedPreset = isZigzagChapter
+      ? 'smooth'
+      : resolveShotSpeedPreset(keyframe, i, dist, choreo);
+    const effectiveEasing = isZigzagChapter
+      ? 'smoothCinematic'
+      : resolveShotEasing(keyframe, speedPreset);
 
-    // En whip-pan acortamos levemente la duración del viaje para un golpe seco y ágil
+    // En whip-pan acortamos la duración; en chapter-zigzag damos una pausa más larga y solemne
     const baseDur = Math.max(0.05, keyframe.duration);
-    const kfDuration = speedPreset === 'whip' ? Math.max(0.32, baseDur * 0.62) : baseDur;
+    const kfDuration = isZigzagChapter
+      ? Math.max(2.1, baseDur)
+      : speedPreset === 'whip'
+        ? Math.max(0.32, baseDur * 0.62)
+        : baseDur;
     const rawProgress = clamp((timeSeconds - keyframe.at) / kfDuration, 0, 1);
     const eased = evaluateEasing(effectiveEasing, rawProgress);
 
     const isStackShot = i === startIdx || keyframe.transitionStyle === 'stack' || dist < 18;
+    const hasZoomTransition = i > startIdx && Math.abs(targetZoom - prevZoom) > 0.08;
     const inTransit = i > startIdx && rawProgress > 0 && rawProgress < 1 && !isStackShot;
-    if (inTransit) {
+    const inZoomTransit = hasZoomTransition && rawProgress > 0 && rawProgress < 1;
+    if (inTransit || inZoomTransit) {
       isCameraTransitioning = true;
     }
 
-    state.x = lerp(prevX, resolved.x, eased);
-    state.y = lerp(prevY, resolved.y, eased);
+    let nextX = lerp(prevX, resolved.x, eased);
+    let nextY = lerp(prevY, resolved.y, eased);
+    if (inTransit && isZigzagChapter && dist > 110) {
+      // Acompañamiento suave (26%) del zig-zag del lápiz para mantener la punta centrada sin marear
+      const nx = -(resolved.y - prevY) / dist;
+      const ny = (resolved.x - prevX) / dist;
+      const sign = i % 2 === 0 ? 1 : -1;
+      const swayAmp = clamp(dist * 0.155, 190, 520) * 0.26 * sign;
+      const env = Math.pow(Math.sin(eased * Math.PI), 0.65);
+      const sway = Math.sin(eased * Math.PI * 4) * env * swayAmp;
+      nextX += nx * sway;
+      nextY += ny * sway;
+    }
+
+    state.x = nextX;
+    state.y = nextY;
     state.rotation = lerp(prevRot, targetRotation, eased);
     state.activeTargetId = keyframe.targetId ?? resolved.activeTargetId;
     state.activeShotIndex = i;
-    state.travelProgress = i === startIdx || isStackShot ? 1 : eased;
+    state.travelProgress = i === startIdx || (isStackShot && !hasZoomTransition) ? 1 : eased;
 
     // Zoom de contexto (Macro vs Micro): al viajar entre escenas separadas, hace un zoom-out
     // parabólico sutil que muestra ambos nodos en contexto y vuelve exactamente a targetZoom al aterrizar.
     let nextZoom = lerp(prevZoom, targetZoom, eased);
     if (inTransit && shouldApplyMacroBridge(keyframe, i, dist, choreo)) {
       const dip = Math.sin(Math.PI * eased);
-      const isStrongBridge = keyframe.transitionStyle === 'macro-bridge' || dist > 1400;
-      const bridgeFactor = isStrongBridge ? 0.42 : 0.24;
+      const isStrongBridge =
+        isZigzagChapter || keyframe.transitionStyle === 'macro-bridge' || dist > 1400;
+      const bridgeFactor = isZigzagChapter ? 0.36 : isStrongBridge ? 0.42 : 0.24;
       nextZoom *= 1 - bridgeFactor * dip;
     }
     state.zoom = Math.max(0.02, nextZoom);
@@ -291,7 +317,13 @@ export function evaluateCameraAtTime(
     // Telemetría de velocidad instantánea para estela direccional sutil (solo durante whip-pan o salto largo)
     if (inTransit) {
       const peakCurve = Math.sin(Math.PI * rawProgress);
-      const velocityBoost = speedPreset === 'whip' ? 1.0 : dist > 1400 ? 0.52 : 0.22;
+      const velocityBoost = isZigzagChapter
+        ? 0.14
+        : speedPreset === 'whip'
+          ? 1.0
+          : dist > 1400
+            ? 0.52
+            : 0.22;
       state.motionSpeed = clamp(peakCurve * velocityBoost, 0, 1);
       state.motionAngleRad = Math.atan2(resolved.y - prevY, resolved.x - prevX);
     } else {
@@ -367,6 +399,7 @@ function shouldApplyMacroBridge(
   choreo?: DslMotionChoreography
 ): boolean {
   if (kf.transitionStyle === 'stack') return false;
+  if (kf.transitionStyle === 'chapter-zigzag') return dist > 180;
   if (kf.transitionStyle === 'macro-bridge') return dist > 260;
   if (choreo?.macroContextZoom && dist > 420) return true;
   if (choreo?.dynamicRhythm && dist > 900 && shotIndex % 3 === 0) return true;

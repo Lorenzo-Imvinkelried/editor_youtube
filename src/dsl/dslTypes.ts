@@ -3,6 +3,25 @@
  * Cualquier IA que genere o modifique una escena debe producir estructuras que cumplan este contrato.
  */
 
+import type {
+  DslEditorialBlockConfig,
+  DslKenBurnsConfig
+} from './editorialTypes';
+
+export type {
+  DslChecklistCardConfig,
+  DslChecklistItem,
+  DslEditorialBlockConfig,
+  DslEditorialChartConfig,
+  DslEditorialChartSeries,
+  DslKenBurnsConfig,
+  DslStatCalloutConfig,
+  DslVersusSide,
+  DslVersusSplitConfig,
+  EditorialBlockVariant,
+  VersusVerdict
+} from './editorialTypes';
+
 export type EasingName =
   | 'linear'
   | 'easeInCubic'
@@ -15,7 +34,7 @@ export type EasingName =
 
 export type CameraSpeedPreset = 'smooth' | 'whip';
 
-export type CameraTransitionStyle = 'travel' | 'macro-bridge' | 'stack';
+export type CameraTransitionStyle = 'travel' | 'macro-bridge' | 'stack' | 'chapter-zigzag';
 
 export type IntroTourDirection = 'reverse' | 'forward' | 'overview-dive';
 
@@ -54,6 +73,8 @@ export interface DslMotionChoreography {
   subtleTilt?: boolean;
   /** Velocidad predeterminada de cámara ('smooth' suave o 'whip' rápido/seco) */
   defaultSpeedPreset?: CameraSpeedPreset;
+  /** Activa Micro Ken Burns interno sutil (zoom/paneo suave dentro del marco) en todas las fotos (default true) */
+  photoKenBurns?: boolean;
 }
 
 export type FixedSubtitleStyle = 'cinema-dark' | 'editorial-cream';
@@ -99,6 +120,8 @@ export interface DslPhotoStackItem {
   imageQuery?: string;
   /** Segundos desde el inicio de la toma hasta que cae esta foto (si se omite, se espacia cada ~3.5s) */
   delay?: number;
+  /** Palabra o frase corta de la narración que dispara la caída de esta foto al milisegundo exacto (`WordBoundary`) */
+  triggerWord?: string;
   /** Rotación sutil aleatoria/determinista sobre el papel (-3° a +3°) */
   rotation?: number;
   /** Desplazamiento horizontal/vertical sutil (px) para efecto pila de fotos real */
@@ -116,7 +139,7 @@ export interface RelativePlacement {
   align?: 'anchor' | 'keepAxis';
 }
 
-export type CanvasNodeType = 'image' | 'svg' | 'text' | 'badge' | 'shape';
+export type CanvasNodeType = 'image' | 'editorial' | 'svg' | 'text' | 'badge' | 'shape';
 
 export type BuiltinSvgIcon =
   | 'brain'
@@ -200,8 +223,16 @@ export interface DslCanvasNode {
   allowOverlap?: boolean;
   /** Pila opcional de fotografías adicionales que caen escalonadas (cada 3–4s) sobre la misma tarjeta */
   photoStack?: DslPhotoStackItem[];
+  /** Configuración de bloque visual editorial cuando type === 'editorial' */
+  editorial?: DslEditorialBlockConfig;
+  /** Ajuste opcional de Micro Ken Burns interno en nodos fotográficos */
+  kenBurns?: DslKenBurnsConfig;
   /** Lista opcional de palabras/frases clave a resaltar con marcador orgánico (además de *palabra* en el texto) */
   highlightWords?: string[];
+  /** Muestra el logo circular del canal (`public/channel-logo/`) a la izquierda de este título */
+  showChannelLogo?: boolean;
+  /** URL opcional para usar un logo circular distinto al de `public/channel-logo/` */
+  channelLogoSrc?: string;
   initialOpacity?: number;
   initialScale?: number;
   initialRotation?: number;
@@ -269,8 +300,26 @@ export interface DslCameraKeyframe {
   easing?: EasingName;
   /** Perfil de velocidad para esta toma: 'smooth' (suave/explicativo) o 'whip' (rápido/impacto) */
   speedPreset?: CameraSpeedPreset;
-  /** Estilo de transición: 'travel' (paneo normal), 'macro-bridge' (zoom-out de contexto) o 'stack' (apilar sin mover cámara) */
+  /** Estilo de transición: 'travel' (paneo normal), 'macro-bridge' (zoom-out de contexto), 'chapter-zigzag' (pausa temática larga con lápiz en zig-zag) o 'stack' (apilar sin mover cámara) */
   transitionStyle?: CameraTransitionStyle;
+}
+
+export interface DslWordTiming {
+  /** Palabra visible normalizada en el subtítulo */
+  w: string;
+  /** Inicio absoluto en segundos sobre la pista de voz maestra */
+  s: number;
+  /** Fin absoluto en segundos sobre la pista de voz maestra */
+  e: number;
+  /** Índice inicial de carácter en el plainText visible del subtítulo */
+  cs: number;
+  /** Índice final exclusivo de carácter en el plainText visible del subtítulo */
+  ce: number;
+}
+
+export interface DslSegmentWordTimings {
+  subtitleNodeId: string;
+  words: DslWordTiming[];
 }
 
 export interface DslAudioTrack {
@@ -280,6 +329,8 @@ export interface DslAudioTrack {
   name: string;
   /** Volumen de reproducción y exportación (0.0 a 1.0) */
   volume: number;
+  /** Marcas temporales reales por palabra (`WordBoundary` de edge-tts) para subtítulos, resaltador y `photoStack.triggerWord` */
+  wordTimings?: DslSegmentWordTimings[];
 }
 
 export interface DslMusicTrack {

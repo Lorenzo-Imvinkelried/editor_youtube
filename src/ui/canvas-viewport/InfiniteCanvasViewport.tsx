@@ -20,6 +20,7 @@ import {
   renderInfiniteCanvasFrame,
   ViewportTransformOverride
 } from '../../engine/canvasRenderer';
+import { subscribeToChannelLogoLoads } from '../../engine/channelLogoLoader';
 import { EvaluatedFrameState, evaluateSceneFrameAtTime } from '../../engine/frameEvaluator';
 import {
   preloadSceneAerialThumbnails,
@@ -163,18 +164,21 @@ export const InfiniteCanvasViewport: React.FC<InfiniteCanvasViewportProps> = ({
     return () => observer.disconnect();
   }, []);
 
-  // Re-renderizar en lotes suaves (~110ms) cuando llegan imágenes/miniaturas para evitar 80+ renders sueltos
+  // Re-renderizar en lotes suaves (~110ms) cuando llegan imágenes/miniaturas o el logo del canal
   useEffect(() => {
     let batchTimer: number | null = null;
-    const unsubscribe = subscribeToImageLoads(() => {
+    const scheduleTick = () => {
       if (batchTimer !== null) return;
       batchTimer = window.setTimeout(() => {
         batchTimer = null;
         setImageLoadTick((t) => t + 1);
       }, 110);
-    });
+    };
+    const unsubImages = subscribeToImageLoads(scheduleTick);
+    const unsubLogo = subscribeToChannelLogoLoads(scheduleTick);
     return () => {
-      unsubscribe();
+      unsubImages();
+      unsubLogo();
       if (batchTimer !== null) {
         window.clearTimeout(batchTimer);
       }

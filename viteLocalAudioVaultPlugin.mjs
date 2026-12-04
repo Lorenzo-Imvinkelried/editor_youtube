@@ -224,6 +224,34 @@ export function localAudioVaultPlugin() {
             }
           }
 
+          // 2.5 Marcas temporales por palabra (`clips/<hash>.words.json`) asociadas al clip
+          if (subPath === '/clip-words') {
+            const clipHash = (urlObj.searchParams.get('clipHash') || '').trim();
+            if (!SAFE_CLIP_HASH_RE.test(clipHash)) {
+              return sendJson(res, 400, { ok: false, error: 'clipHash inválido' });
+            }
+            const clipsDir = path.join(audioDir, 'clips');
+            const wordsPath = path.join(clipsDir, `${clipHash}.words.json`);
+
+            if (req.method === 'POST') {
+              fs.mkdirSync(clipsDir, { recursive: true });
+              const body = await readRequestBuffer(req);
+              const parsed = JSON.parse(body.toString('utf8') || '{}');
+              const words = Array.isArray(parsed.words) ? parsed.words : [];
+              fs.writeFileSync(wordsPath, JSON.stringify(words), 'utf8');
+              return sendJson(res, 200, { ok: true, count: words.length });
+            }
+
+            if (req.method === 'GET') {
+              if (!fs.existsSync(wordsPath)) {
+                return sendJson(res, 404, { ok: false });
+              }
+              const raw = fs.readFileSync(wordsPath, 'utf8');
+              const words = JSON.parse(raw);
+              return sendJson(res, 200, { ok: true, words: Array.isArray(words) ? words : [] });
+            }
+          }
+
           // 3. Consulta masiva rápida de qué clips ya están respaldados en disco
           if (subPath === '/clips-check' && req.method === 'POST') {
             const body = await readRequestBuffer(req);

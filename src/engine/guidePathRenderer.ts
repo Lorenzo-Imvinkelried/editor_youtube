@@ -72,16 +72,21 @@ export function renderAnimatedGuidePath(
     const seg = buildSegment(prevKf, currKf, i);
     if (!seg) continue;
 
+    const isZigzagChapter = currKf.transitionStyle === 'chapter-zigzag';
     const isCurrentSegment = i === activeIdx;
     const drawFraction = isCurrentSegment ? travelProgress : 1;
     if (drawFraction <= 0.01) continue;
 
     ctx.strokeStyle = strokeColor;
-    ctx.globalAlpha = isCurrentSegment ? 0.68 : 0.24;
-    ctx.lineWidth = isCurrentSegment ? baseLineWidth : baseLineWidth * 0.85;
+    ctx.globalAlpha = isCurrentSegment ? (isZigzagChapter ? 0.78 : 0.68) : 0.24;
+    ctx.lineWidth = isCurrentSegment
+      ? baseLineWidth * (isZigzagChapter ? 1.15 : 1)
+      : baseLineWidth * 0.85;
     ctx.setLineDash([dashOn, dashOff]);
 
-    const head = strokePartialQuadratic(ctx, seg, drawFraction);
+    const head = isZigzagChapter
+      ? strokePartialChapterZigzag(ctx, seg, i, drawFraction)
+      : strokePartialQuadratic(ctx, seg, drawFraction);
 
     if (isCurrentSegment && drawFraction > 0.03 && drawFraction < 0.996) {
       drawGuideTraveler(
@@ -380,6 +385,54 @@ function strokePartialQuadratic(
     const inv = 1 - t;
     const px = inv * inv * seg.x0 + 2 * inv * t * seg.cx + t * t * seg.x1;
     const py = inv * inv * seg.y0 + 2 * inv * t * seg.cy + t * t * seg.y1;
+    ctx.lineTo(px, py);
+    prevX = lastX;
+    prevY = lastY;
+    lastX = px;
+    lastY = py;
+  }
+
+  ctx.stroke();
+  return {
+    x: lastX,
+    y: lastY,
+    angle: Math.atan2(lastY - prevY, lastX - prevX)
+  };
+}
+
+/**
+ * Traza una curva orgánica en zig-zag suave (4 vaivenes amortiguados con envolvente `sin(π·t)`)
+ * para separar visualmente capítulos o cambios de tema con una pausa deliberada del lápiz.
+ */
+function strokePartialChapterZigzag(
+  ctx: CanvasRenderingContext2D,
+  seg: SegmentGeometry,
+  index: number,
+  fraction: number
+): { x: number; y: number; angle: number } {
+  const dx = seg.x1 - seg.x0;
+  const dy = seg.y1 - seg.y0;
+  const dist = Math.max(1, Math.hypot(dx, dy));
+  const nx = -dy / dist;
+  const ny = dx / dist;
+  const sign = index % 2 === 0 ? 1 : -1;
+  const zigzagAmp = clamp(dist * 0.155, 190, 520) * sign;
+
+  const steps = Math.max(24, Math.round(76 * fraction));
+  ctx.beginPath();
+  ctx.moveTo(seg.x0, seg.y0);
+
+  let prevX = seg.x0;
+  let prevY = seg.y0;
+  let lastX = seg.x0;
+  let lastY = seg.y0;
+
+  for (let s = 1; s <= steps; s++) {
+    const t = (s / steps) * fraction;
+    const env = Math.pow(Math.sin(t * Math.PI), 0.65);
+    const wave = Math.sin(t * Math.PI * 4) * env * zigzagAmp;
+    const px = seg.x0 + dx * t + nx * wave;
+    const py = seg.y0 + dy * t + ny * wave;
     ctx.lineTo(px, py);
     prevX = lastX;
     prevY = lastY;

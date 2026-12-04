@@ -10,6 +10,7 @@ import {
   DslCanvasNode,
   DslFixedSubtitlesConfig,
   DslScene,
+  DslSegmentWordTimings,
   DslTimelineAction,
   YouTubeAspectPreset
 } from '../dsl/dslTypes';
@@ -24,6 +25,10 @@ import {
 } from './keywordHighlightHelper';
 import { extractSceneNarrationSegments } from './narrationExtractor';
 import { fitTextToBox, measureTextWidth } from './textMeasure';
+import {
+  computeWordSyncedCharBudget,
+  getSegmentWordTimings
+} from './wordTimingEvaluator';
 import { ComputedYouTubeFrameRect } from './youtubeFrameOverlay';
 
 export interface ActiveFixedSubtitle {
@@ -32,6 +37,8 @@ export interface ActiveFixedSubtitle {
   opacity: number;
   /** Progreso 0..1 del efecto máquina de escribir (letra por letra) */
   revealProgress: number;
+  /** Si existe `WordBoundary`, cantidad exacta de caracteres hablados en `plainText` */
+  syncedPlainCharCount?: number;
   accentColor: string;
   segmentIndex: number;
 }
@@ -44,6 +51,7 @@ interface CompiledSubtitleCue {
   ranges: HighlightCharRange[];
   accentColor: string;
   segmentIndex: number;
+  subtitleNodeId?: string;
 }
 
 /** Margen lógico inferior reservado para el cuadro fijo (en espacio lógico 1600×900 o 900×1600) */
@@ -75,16 +83,19 @@ export function isCanvasNarrationCardHidden(
 let cachedNodesRef: DslCanvasNode[] | null = null;
 let cachedCameraRef: DslCameraKeyframe[] | null = null;
 let cachedTimelineRef: DslTimelineAction[] | null = null;
+let cachedWordTimingsRef: DslSegmentWordTimings[] | undefined = undefined;
 let cachedLeadIn: number | null = null;
 let cachedDuration: number | null = null;
 let cachedCues: CompiledSubtitleCue[] = [];
 
 function getCompiledSubtitleCues(scene: DslScene): CompiledSubtitleCue[] {
   const leadIn = Math.max(0, scene.fixedSubtitles?.introLeadInSeconds ?? 0.8);
+  const wordTimingsRef = scene.audioTrack?.wordTimings;
   if (
     scene.nodes === cachedNodesRef &&
     scene.cameraTrack === cachedCameraRef &&
     scene.timeline === cachedTimelineRef &&
+    wordTimingsRef === cachedWordTimingsRef &&
     leadIn === cachedLeadIn &&
     scene.duration === cachedDuration
   ) {
@@ -123,23 +134,35 @@ function getCompiledSubtitleCues(scene: DslScene): CompiledSubtitleCue[] {
     const twDur = tw ? Math.max(1.2, tw.duration) : Math.max(2.2, (slotEnd - speakStart) * 0.72);
     const twEnd = speakStart + twDur;
     const isAutosyncedTw = tw !== undefined && seg.endAt - twEnd <= 1.25 && twEnd > speakStart + 0.5;
-    const cueEnd = isAutosyncedTw ? Math.min(slotEnd, twEnd + 0.24) : slotEnd;
-    const revealEndAt = Math.min(cueEnd, twEnd);
+    let cueStart = speakStart;
+    let cueEnd = isAutosyncedTw ? Math.min(slotEnd, twEnd + 0.24) : slotEnd;
+    let revealEndAt = Math.min(cueEnd, twEnd);
+
+    const segWords = getSegmentWordTimings(scene, seg.subtitleNodeId);
+    if (segWords && segWords.length > 0) {
+      const firstWordS = segWords[0].s;
+      const lastWordE = segWords[segWords.length - 1].e;
+      cueStart = Math.max(seg.startAt, Math.min(cueStart, firstWordS - 0.08));
+      cueEnd = Math.min(slotEnd, Math.max(cueEnd, lastWordE + 0.2));
+      revealEndAt = Math.min(cueEnd, Math.max(cueStart + 0.25, lastWordE));
+    }
 
     cues.push({
-      startAt: speakStart,
+      startAt: cueStart,
       revealEndAt,
       endAt: cueEnd,
       text: parsed.plainText,
       ranges: parsed.ranges,
       accentColor: srcNode?.color || '#2c4a3e',
-      segmentIndex: seg.index
+      segmentIndex: seg.index,
+      subtitleNodeId: seg.subtitleNodeId
     });
   }
 
   cachedNodesRef = scene.nodes;
   cachedCameraRef = scene.cameraTrack;
   cachedTimelineRef = scene.timeline;
+  cachedWordTimingsRef = wordTimingsRef;
   cachedLeadIn = leadIn;
   cachedDuration = scene.duration;
   cachedCues = cues;
@@ -182,13 +205,21 @@ export function getActiveFixedSubtitleAtTime(
   const remaining = match.endAt - timeSeconds;
   const opacity = Math.min(clamp(elapsed / fadeInDur, 0, 1), clamp(remaining / fadeOutDur, 0, 1));
   const revealSpan = Math.max(0.25, match.revealEndAt - match.startAt);
-  const revealProgress = clamp(elapsed / revealSpan, 0, 1);
+  const segWords = getSegmentWordTimings(scene, match.subtitleNodeId);
+  let revealProgress = clamp(elapsed / revealSpan, 0, 1);
+  let syncedPlainCharCount: number | undefined;
+
+  if (segWords && segWords.length > 0) {
+    syncedPlainCharCount = computeWordSyncedCharBudget(segWords, match.text.length, timeSeconds);
+    revealProgress = clamp(syncedPlainCharCount / Math.max(1, match.text.length), 0, 1);
+  }
 
   return {
     text: match.text,
     ranges: match.ranges,
     opacity,
     revealProgress,
+    syncedPlainCharCount,
     accentColor: match.accentColor,
     segmentIndex: match.segmentIndex
   };
@@ -308,7 +339,10 @@ export function renderFixedSubtitlesOverlay(
 
   // 2. Calcular posiciones exactas de cada línea y pintar primero los resaltadores orgánicos detrás
   const totalChars = fitted.lines.reduce((acc, line) => acc + line.length, 0);
-  const charBudget = Math.max(1, Math.round(totalChars * active.revealProgress));
+  const charBudget =
+    active.syncedPlainCharCount !== undefined
+      ? mapPlainCharCountToWrappedChars(active.text, fitted.lines, active.syncedPlainCharCount)
+      : Math.max(1, Math.round(totalChars * active.revealProgress));
   const scaledFontSize = fitted.size * scale;
   const scaledLineH = lineHeight * scale;
   const firstLineY = boxY + padY * scale + scaledLineH * 0.5;
@@ -372,6 +406,30 @@ export function renderFixedSubtitlesOverlay(
   }
 
   ctx.restore();
+}
+
+function mapPlainCharCountToWrappedChars(
+  plainText: string,
+  lines: string[],
+  plainCharCount: number
+): number {
+  let cursor = 0;
+  let wrappedCount = 0;
+  for (const line of lines) {
+    if (!line) continue;
+    const foundAt = plainText.indexOf(line, cursor);
+    const lineStart = foundAt >= 0 ? foundAt : cursor;
+    const lineEnd = lineStart + line.length;
+    if (plainCharCount <= lineStart) break;
+    if (plainCharCount >= lineEnd) {
+      wrappedCount += line.length;
+    } else {
+      wrappedCount += plainCharCount - lineStart;
+      break;
+    }
+    cursor = lineEnd;
+  }
+  return Math.max(1, wrappedCount);
 }
 
 function adaptVintageAccent(rawColor: string | undefined, isLightPaper: boolean): string {
