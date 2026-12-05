@@ -28,3 +28,7 @@ projects/*/assets/audio/
 # Logo privado del canal (se carga automáticamente en local desde public/channel-logo/)
 public/channel-logo/*
 !public/channel-logo/README.txt
+
+# Audios privados de referencia para clonación de voz (Colab Chatterbox)
+public/voices/*
+!public/voices/README.txt

@@ -1,20 +1,28 @@
 /**
- * Responsabilidad Única: Modal de Audio multipista del proyecto con tres pestañas:
- * 1) Música Instrumental en Bucle Inteligente (WAV/MP3/M4A/OGG/FLAC con crossfade y fade-out).
- * 2) Locución Automática IA con ElevenLabs (+ auto-sync del timeline).
- * 3) Subir pista de Voz / Audio manual desde archivo o link.
+ * Responsabilidad Única: Modal de Audio multipista del proyecto con cinco pestañas:
+ * 1) Voz IA Gratis (`edge-tts` local ilimitado).
+ * 2) Clonación de Voz con Chatterbox Multilingual en Google Colab (GPU T4 gratis).
+ * 3) Música Instrumental en Bucle Inteligente (WAV/MP3/M4A/OGG/FLAC con crossfade y fade-out).
+ * 4) Locución Automática IA con ElevenLabs (+ auto-sync del timeline).
+ * 5) Subir pista de Voz / Audio manual desde archivo o link.
  */
 
 import React, { useMemo, useState } from 'react';
-import { Check, Layers, Loader2, Mic, Music, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
+import { Check, Cpu, Layers, Loader2, Mic, Music, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import { DslAudioTrack, DslMusicTrack, DslScene } from '../../dsl/dslTypes';
 import { stitchTwoVoiceFilesToMasterWavUrl } from '../../engine/elevenLabsClient';
 import { extractSceneNarrationSegments } from '../../engine/narrationExtractor';
+import { ColabChatterboxNarrationTab } from './ColabChatterboxNarrationTab';
 import { ElevenLabsNarrationTab } from './ElevenLabsNarrationTab';
 import { FreeNeuralNarrationTab } from './FreeNeuralNarrationTab';
 import { InstrumentalMusicTab } from './InstrumentalMusicTab';
 
-export type AudioModalTab = 'free-neural-tts' | 'instrumental-music' | 'elevenlabs' | 'voice-file';
+export type AudioModalTab =
+  | 'free-neural-tts'
+  | 'colab-chatterbox'
+  | 'instrumental-music'
+  | 'elevenlabs'
+  | 'voice-file';
 
 interface AudioManagerModalProps {
   projectId: string;
@@ -116,7 +124,7 @@ export const AudioManagerModal: React.FC<AudioManagerModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <div className="modal-tabs">
+          <div className="modal-tabs" style={{ flexWrap: 'wrap' }}>
             <button
               type="button"
               className={`modal-tab-btn ${activeTab === 'free-neural-tts' ? 'active' : ''}`}
@@ -124,6 +132,14 @@ export const AudioManagerModal: React.FC<AudioManagerModalProps> = ({
             >
               <Sparkles size={14} />
               Voz IA Gratis {scene.audioTrack?.src ? '●' : ''}
+            </button>
+            <button
+              type="button"
+              className={`modal-tab-btn ${activeTab === 'colab-chatterbox' ? 'active' : ''}`}
+              onClick={() => setActiveTab('colab-chatterbox')}
+            >
+              <Cpu size={14} />
+              Clonar Voz (Colab)
             </button>
             <button
               type="button"
@@ -159,6 +175,15 @@ export const AudioManagerModal: React.FC<AudioManagerModalProps> = ({
         <div className="modal-body" style={{ overflowY: 'auto' }}>
           {activeTab === 'free-neural-tts' ? (
             <FreeNeuralNarrationTab
+              projectId={projectId}
+              scene={scene}
+              onApplyNarration={(track, retimedScene) =>
+                onSaveAudioAndScene(track, retimedScene)
+              }
+              onClose={onClose}
+            />
+          ) : activeTab === 'colab-chatterbox' ? (
+            <ColabChatterboxNarrationTab
               projectId={projectId}
               scene={scene}
               onApplyNarration={(track, retimedScene) =>
